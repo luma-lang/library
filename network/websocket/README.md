@@ -5,6 +5,9 @@ program that runs a GLib or GTK main loop. This experimental binding
 supports a loopback listener and asynchronous `ws://` and `wss://` clients.
 It runs on Linux x86-64 with the full Luma compiler 0.10.10 or later.
 
+In an existing project, use `luma install websocket@0.1.0` and add the
+native libraries listed in the example to your application manifest.
+
 ## Build the echo example
 
 Install Git, a C linker, libsoup 3 and GLib development files.

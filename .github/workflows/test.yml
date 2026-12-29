@@ -69,3 +69,6 @@ jobs:
           export GIT_CONFIG_GLOBAL="$RUNNER_TEMP/catalog.gitconfig"
           git config --global "url.file://$mirror.insteadOf" https://github.com/luma-lang/library.git
           python3 database/sqlite/tests/run.py --catalog
+          if [ "${{ matrix.version }}" = '0.10.10' ]; then
+            /usr/bin/python3 network/websocket/tests/run.py --catalog
+          fi
