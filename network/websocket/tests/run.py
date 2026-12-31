@@ -208,6 +208,52 @@ async def exercise_queries(binary, tls, cert):
     print("PASS", binary.parent.name, "request queries with escapes, without a query and of 2000 bytes")
 
 
+def handshake_headers(ws, side):
+    # websockets 14 moved request_headers and response_headers onto HTTP objects.
+    message = getattr(ws, side, None)
+    return message.headers if message is not None else getattr(ws, side + "_headers")
+
+
+async def exercise_plain(binary, tls, cert):
+    """Both peers here offer compression. A 4097-byte text shrinks to a few bytes with it.
+
+    libsoup drops the transport on a frame over the limit, with or without a 1009 close frame.
+    """
+    dropped = (1006, 1009)
+    env = dict(os.environ, G_DEBUG="fatal-warnings")
+    port = free_port()
+    proc = await asyncio.create_subprocess_exec(binary, "listen", port, stdout=subprocess.PIPE, env=env)
+    try:
+        assert (await asyncio.wait_for(proc.stdout.readline(), 5)).strip() == b"listening"
+        async with websockets.connect(f"ws://127.0.0.1:{port}/echo", origin=ORIGIN) as client:
+            assert "Sec-WebSocket-Extensions" in handshake_headers(client, "request")
+            assert "Sec-WebSocket-Extensions" not in handshake_headers(client, "response")
+            await client.send("x" * 4097)
+            await asyncio.wait_for(client.wait_closed(), 5)
+            assert client.close_code in dropped, client.close_code
+        output, _ = await asyncio.wait_for(proc.communicate(), 5)
+        assert proc.returncode == 0 and output == b"", (output, proc.returncode)
+    finally:
+        if proc.returncode is None:
+            proc.kill()
+            await proc.wait()
+
+    received = []
+
+    async def peer(ws):
+        assert "Sec-WebSocket-Extensions" not in handshake_headers(ws, "request")
+        received.append(await ws.recv())
+        await ws.send("x" * 4097)
+        await ws.wait_closed()
+        received.append(ws.close_code)
+
+    async with websockets.serve(peer, "127.0.0.1", 0, ssl=tls) as server:
+        port = str(server.sockets[0].getsockname()[1])
+        await run(binary, "connect", f"wss://127.0.0.1:{port}/echo", cert, expected="")
+    assert received[0] == "ready" and received[1] in dropped, received
+    print("PASS", binary.parent.name, "no compression with peers that offer it, as listener and as client")
+
+
 def outside_address():
     """Return an IPv4 address of this host other than loopback, if it has one."""
     with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
@@ -272,7 +318,7 @@ libs = ["soup-3.0", "gio-2.0", "gobject-2.0", "glib-2.0"]
         for source, scenario in (("binary.lm", exercise_bytes), ("protocol.lm", exercise_protocols),
                                  ("limit.lm", exercise_limits), ("listen.lm", exercise_listeners),
                                  ("trust.lm", exercise_trust), ("close.lm", exercise_closes),
-                                 ("query.lm", exercise_queries)):
+                                 ("query.lm", exercise_queries), ("plain.lm", exercise_plain)):
             shutil.copy(PACKAGE / "tests" / source, root / "src/main.lm")
             for mode, flags in MODES:
                 subprocess.run(["luma", "build", *flags], cwd=root, check=True)

@@ -1,6 +1,8 @@
 // libsoup 3 uses the GLib main context, shared with GTK. Keep callbacks and
 // their data alive until the async operation or signal handler is finished.
 extern "C" function soup_server_new(first: ptr): ptr;
+extern "C" function soup_server_remove_websocket_extension(server: ptr, kind: u64);
+extern "C" function soup_websocket_extension_deflate_get_type(): u64;
 extern "C" function soup_server_listen_local(server: ptr, port: u32, options: i32, error: ptr): i32;
 extern "C" function soup_server_listen(server: ptr, address: ptr, options: i32, error: ptr): i32;
 extern "C" function soup_server_message_get_uri(message: ptr): ptr;
@@ -83,6 +85,9 @@ export unsafe function newServer(path: str, origin: str, protocols: str, cb: ptr
     if (!path.startsWith("/") || origin == "" || cb == 0 || !validProtocols(protocols)) { return 0; }
     const server = soup_server_new(0);
     if (server == 0) { return 0; }
+    // libsoup limits a compressed frame, not the message it inflates to.
+    // A client session offers no compression unless the caller adds it.
+    soup_server_remove_websocket_extension(server, soup_websocket_extension_deflate_get_type());
     const list = split(protocols);
     soup_server_add_websocket_handler(server, path, origin, list, cb, data, 0);
     g_strfreev(list);

@@ -1,0 +1,64 @@
+import * as ws from "websocket";
+import * as os from "os";
+
+extern "C" function g_main_loop_new(context: ptr, running: i32): ptr;
+extern "C" function g_main_loop_run(loop: ptr);
+extern "C" function g_main_loop_quit(loop: ptr);
+extern "C" function g_main_loop_unref(loop: ptr);
+
+// A message that passed the transport limit reached this callback.
+export "C" function heard(connection: ptr, kind: i32, bytes: ptr, loop: ptr) {
+    unsafe {
+        println("message");
+        ws.closeSocket(connection);
+    }
+}
+
+export "C" function done(connection: ptr, loop: ptr) {
+    unsafe {
+        ws.release(connection);
+        g_main_loop_quit(loop);
+    }
+}
+
+export "C" function accepted(server: ptr, message: ptr, path: str, connection: ptr, loop: ptr) {
+    unsafe { ws.watch(ws.retain(connection), fnPtr(heard), fnPtr(done), loop); }
+}
+
+export "C" function ready(session: ptr, result: ptr, loop: ptr) {
+    unsafe {
+        const connection = ws.finish(session, result);
+        if (connection == 0) {
+            println("rejected");
+            g_main_loop_quit(loop);
+            return;
+        }
+        ws.watch(connection, fnPtr(heard), fnPtr(done), loop);
+        assert(ws.sendText(connection, "ready"));
+    }
+}
+
+// Arguments: listen and a port, or connect, a URL and a certificate file.
+function main() {
+    unsafe {
+        const loop = g_main_loop_new(0, 0);
+        const origin = "http://luma.invalid";
+        let server: ptr = 0;
+        let client: ptr = 0;
+        if (os.argStr(1) == "listen") {
+            let port = 0;
+            try { port = i64.parse(os.argStr(2))?; } catch (e) { os.exit(2); }
+            server = ws.listenLocal(port, "/echo", origin, fnPtr(accepted), loop);
+            assert(server != 0);
+            println("listening");
+        } else {
+            client = ws.newSessionWith(os.argStr(3));
+            assert(client != 0);
+            assert(ws.connectAsync(client, os.argStr(2), origin, fnPtr(ready), loop));
+        }
+        g_main_loop_run(loop);
+        ws.release(server);
+        ws.release(client);
+        g_main_loop_unref(loop);
+    }
+}
