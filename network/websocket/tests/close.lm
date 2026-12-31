@@ -1,0 +1,91 @@
+import * as ws from "websocket";
+import * as os from "os";
+
+extern "C" function g_main_loop_new(context: ptr, running: i32): ptr;
+extern "C" function g_main_loop_run(loop: ptr);
+extern "C" function g_main_loop_quit(loop: ptr);
+extern "C" function g_main_loop_unref(loop: ptr);
+
+// Zero waits for the peer to close.
+function wanted(): i64 {
+    let code = 0;
+    try { code = i64.parse(os.argStr(4))?; } catch (e) { os.exit(2); }
+    return code;
+}
+
+unsafe function closeAsAsked(connection: ptr) {
+    assert(!ws.closeWith(0, 1000, ""));
+    assert(!ws.closeWith(connection, 999, ""));
+    assert(!ws.closeWith(connection, 1001, ""));
+    assert(!ws.closeWith(connection, 1006, ""));
+    assert(!ws.closeWith(connection, 2999, ""));
+    assert(!ws.closeWith(connection, 5000, ""));
+    let long = StringBuilder.new();
+    for (const i of 0..124) { long.appendByte(120); }
+    assert(!ws.closeWith(connection, 4000, long.toString()));
+    assert(ws.closeCode(connection) == 0);
+    assert(ws.closeReason(connection) == "");
+    assert(ws.closeWith(connection, wanted(), os.argStr(5)));
+    assert(!ws.closeWith(connection, 1000, ""));
+}
+
+export "C" function onClosed(connection: ptr, loop: ptr) {
+    unsafe { ws.release(connection); }
+}
+
+export "C" function ignore(connection: ptr, kind: i32, bytes: ptr, loop: ptr) {}
+
+// The listener closes each connection with the requested code.
+export "C" function accepted(server: ptr, message: ptr, path: str, connection: ptr, loop: ptr) {
+    unsafe {
+        ws.watch(ws.retain(connection), fnPtr(ignore), fnPtr(onClosed), loop);
+        closeAsAsked(connection);
+    }
+}
+
+export "C" function done(connection: ptr, loop: ptr) {
+    unsafe {
+        println("closed " + ws.closeCode(connection).toString() + " [" + ws.closeReason(connection) + "]");
+        ws.release(connection);
+        g_main_loop_quit(loop);
+    }
+}
+
+export "C" function ready(session: ptr, result: ptr, loop: ptr) {
+    unsafe {
+        const connection = ws.finish(session, result);
+        if (connection == 0) {
+            println("rejected");
+            g_main_loop_quit(loop);
+            return;
+        }
+        ws.watch(connection, fnPtr(ignore), fnPtr(done), loop);
+        if (os.argStr(1) == "remote" && wanted() != 0) { closeAsAsked(connection); }
+    }
+}
+
+// Arguments: local or remote, the port, the URL, the code, the reason
+// and for a remote peer its certificate file.
+function main() {
+    unsafe {
+        const loop = g_main_loop_new(0, 0);
+        const origin = "http://luma.invalid";
+        let server: ptr = 0;
+        let ca = "";
+        if (os.argStr(1) == "local") {
+            let port = 0;
+            try { port = i64.parse(os.argStr(2))?; } catch (e) { os.exit(2); }
+            server = ws.listenLocal(port, "/echo", origin, fnPtr(accepted), loop);
+            assert(server != 0);
+        } else {
+            ca = os.argStr(6);
+        }
+        const client = ws.newSessionWith(ca);
+        assert(client != 0);
+        assert(ws.connectAsync(client, os.argStr(3), origin, fnPtr(ready), loop));
+        g_main_loop_run(loop);
+        ws.release(server);
+        ws.release(client);
+        g_main_loop_unref(loop);
+    }
+}

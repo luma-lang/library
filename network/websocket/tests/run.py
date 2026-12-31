@@ -21,9 +21,9 @@ PACKAGE = Path(__file__).resolve().parents[1]
 MODES = (("debug", []), ("release", ["--release"]))
 
 
-def certificate(root):
-    cert = root / "server.pem"
-    key = root / "key.pem"
+def certificate(root, name="server"):
+    cert = root / f"{name}.pem"
+    key = root / f"{name}-key.pem"
     subprocess.run(["openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes",
                     "-days", "1", "-subj", "/CN=127.0.0.1", "-addext", "subjectAltName=IP:127.0.0.1",
                     "-keyout", key, "-out", cert], stderr=subprocess.PIPE, check=True)
@@ -156,6 +156,49 @@ async def exercise_limits(binary, tls, cert):
     print("PASS", binary.parent.name, "default and raised limits, large frames and fragmented messages")
 
 
+async def exercise_trust(binary, tls, cert):
+    received = []
+
+    async def peer(ws):
+        received.append(await ws.recv())
+        await ws.send(TEXT)
+        await ws.wait_closed()
+
+    _, other = certificate(cert.parent, "other")
+    for ca, expected in ((cert, "echo ok"), ("", "rejected"), (other, "rejected"),
+                         (os.path.relpath(cert), "invalid")):
+        async with websockets.serve(peer, "127.0.0.1", 0, ssl=tls, compression=None) as server:
+            port = str(server.sockets[0].getsockname()[1])
+            await run(binary, f"wss://127.0.0.1:{port}/echo", ca, expected=expected)
+    assert received == [TEXT]
+    print("PASS", binary.parent.name, "a private certificate file, system trust, another certificate and invalid paths")
+
+
+async def exercise_closes(binary, tls, cert):
+    closes = ((4000, "Session expired"), (1000, ""), (4999, "หมดเวลา 🌙"), (3000, "x" * 123))
+    for code, reason in closes:
+        port = free_port()
+        await run(binary, "local", port, f"ws://127.0.0.1:{port}/echo", str(code), reason,
+                  expected=f"closed {code} [{reason}]")
+
+    seen = []
+
+    async def peer(ws):
+        if ours:
+            await ws.close(code=ours[0], reason=ours[1])
+        await ws.wait_closed()
+        seen.append((ws.close_code, ws.close_reason))
+
+    for ours, (code, reason) in [(None, close) for close in closes] + [((4001, "bye"), (0, ""))]:
+        async with websockets.serve(peer, "127.0.0.1", 0, ssl=tls, compression=None) as server:
+            port = str(server.sockets[0].getsockname()[1])
+            shown = ours or (code, reason)
+            await run(binary, "remote", port, f"wss://127.0.0.1:{port}/echo", str(code), reason, cert,
+                      expected=f"closed {shown[0]} [{shown[1]}]")
+    assert seen == list(closes) + [(4001, "bye")], seen
+    print("PASS", binary.parent.name, "close codes and reasons sent and received, and invalid ones refused")
+
+
 def outside_address():
     """Return an IPv4 address of this host other than loopback, if it has one."""
     with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
@@ -218,7 +261,8 @@ libs = ["soup-3.0", "gio-2.0", "gobject-2.0", "glib-2.0"]
     # The published 0.1.0 catalog package has only the text calls.
     if "--catalog" not in sys.argv:
         for source, scenario in (("binary.lm", exercise_bytes), ("protocol.lm", exercise_protocols),
-                                 ("limit.lm", exercise_limits), ("listen.lm", exercise_listeners)):
+                                 ("limit.lm", exercise_limits), ("listen.lm", exercise_listeners),
+                                 ("trust.lm", exercise_trust), ("close.lm", exercise_closes)):
             shutil.copy(PACKAGE / "tests" / source, root / "src/main.lm")
             for mode, flags in MODES:
                 subprocess.run(["luma", "build", *flags], cwd=root, check=True)

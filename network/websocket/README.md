@@ -6,11 +6,11 @@ supports a loopback listener and asynchronous `ws://` and `wss://` clients.
 It runs on Linux x86-64 with the full Luma compiler 0.10.10 or later.
 
 The catalog release `luma install websocket@0.1.0` exchanges text
-messages. For binary messages, subprotocols, a larger message limit and
-a listener that other hosts can reach in 0.2.0, put this checkout next
-to your project and run
-`luma install --path ../library/network/websocket` from the project. Add the native libraries listed in the example to your
-application manifest.
+messages. Steps 5 to 10 below describe 0.2.0. To use it, put this
+checkout next to your project and run
+`luma install --path ../library/network/websocket` from the project.
+Add the native libraries listed in the example to your application
+manifest.
 
 ## Build the echo example
 
@@ -101,6 +101,18 @@ Run these operations on a single GLib main context.
    listener has no TLS, and a peer other than a browser can send any
    origin. Put it behind a reverse proxy that terminates TLS, and
    authenticate each peer in your own protocol before trusting it.
+9. For a server with a private certificate authority, create the session
+   with `newSessionWith(ca)`. Pass the absolute path of a PEM file. It
+   replaces system trust for that session. A relative path or a file
+   that cannot be loaded returns zero. An empty string keeps system
+   trust. Verification stays on in both cases.
+10. `closeWith(connection, code, reason)` closes with 1000 or an
+    application code from 3000 to 4999. The reason holds up to 123 bytes
+    of UTF-8 and can be empty. Another code, a longer reason or a
+    connection that is not open returns false. In the closed callback,
+    `closeCode(connection)` returns the code that the peer sent, or 1005
+    if its close frame held none. `closeReason(connection)` returns an
+    owned copy of the peer's reason.
 
 The binding does not provide authentication, delivery acknowledgments,
 persistent queues or a TLS server. Refer to the [server callback](https://libsoup.gnome.org/libsoup-3.0/callback.ServerWebsocketCallback.html)
@@ -123,5 +135,7 @@ Python peer over TLS. A [third](tests/protocol.lm) checks subprotocol
 selection with both kinds of peer. A [fourth](tests/limit.lm) exchanges
 messages at the default and a raised limit, including oversized frames
 and messages split into frames. A [fifth](tests/listen.lm) listens on
-chosen addresses and checks which ones a client can reach. Add
-`--catalog` to run only the checks for the published 0.1.0 package.
+chosen addresses and checks which ones a client can reach. A
+[sixth](tests/trust.lm) connects with a private certificate file, and a
+[seventh](tests/close.lm) sends and receives close codes and reasons.
+Add `--catalog` to run only the checks for the published 0.1.0 package.

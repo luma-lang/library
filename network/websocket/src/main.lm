@@ -8,6 +8,8 @@ extern "C" function soup_server_add_websocket_handler(server: ptr, path: str, or
 extern "C" function soup_session_new(): ptr;
 extern "C" function soup_session_set_timeout(session: ptr, seconds: u32);
 extern "C" function soup_session_set_proxy_resolver(session: ptr, resolver: ptr);
+extern "C" function soup_session_set_tls_database(session: ptr, db: ptr);
+extern "C" function g_tls_file_database_new(path: str, error: ptr): ptr;
 extern "C" function soup_message_new(method: str, url: str): ptr;
 extern "C" function soup_message_set_flags(message: ptr, flags: i32);
 extern "C" function soup_session_websocket_connect_async(session: ptr, message: ptr, origin: str, protocols: ptr, priority: i32, cancel: ptr, cb: ptr, data: ptr);
@@ -18,7 +20,9 @@ extern "C" function soup_websocket_connection_get_state(connection: ptr): i32;
 extern "C" function soup_websocket_connection_get_protocol(connection: ptr): ptr;
 extern "C" function soup_websocket_connection_send_text(connection: ptr, text: str);
 extern "C" function soup_websocket_connection_send_binary(connection: ptr, data: ptr, length: u64);
-extern "C" function soup_websocket_connection_close(connection: ptr, code: u16, reason: ptr);
+extern "C" function soup_websocket_connection_close(connection: ptr, code: u16, reason: str);
+extern "C" function soup_websocket_connection_get_close_code(connection: ptr): u16;
+extern "C" function soup_websocket_connection_get_close_data(connection: ptr): ptr;
 extern "C" function g_signal_connect_data(obj: ptr, signal: str, cb: ptr, data: ptr, destroy: ptr, flags: i32): u64;
 extern "C" function g_object_ref(obj: ptr): ptr;
 extern "C" function g_object_unref(obj: ptr);
@@ -117,6 +121,22 @@ export unsafe function newSession(): ptr {
         soup_session_set_timeout(session, 10);
         soup_session_set_proxy_resolver(session, 0);
     }
+    return session;
+}
+
+// Verify servers against one PEM file in place of system trust. Give
+// its absolute path. An empty path keeps system trust.
+export unsafe function newSessionWith(ca: str): ptr {
+    if (ca != "" && !ca.startsWith("/")) { return 0; }
+    const session = newSession();
+    if (session == 0 || ca == "") { return session; }
+    const db = g_tls_file_database_new(ca, 0);
+    if (db == 0) {
+        g_object_unref(session);
+        return 0;
+    }
+    soup_session_set_tls_database(session, db);
+    g_object_unref(db);
     return session;
 }
 
@@ -240,17 +260,22 @@ export unsafe function readBytesFrom(connection: ptr, kind: i32, bytes: ptr, mut
     return bytesWithin(kind, bytes, limitOf(connection), out);
 }
 
-// Return an owned copy of the selected subprotocol, or "" if none was.
-export unsafe function protocol(connection: ptr): str {
+// Copy a C string that libsoup owns. A null pointer gives "".
+unsafe function copied(from: ptr): str {
     let text = StringBuilder.new();
-    if (connection == 0) { return text.toString(); }
-    let at = soup_websocket_connection_get_protocol(connection);
+    let at = from;
     if (at == 0) { return text.toString(); }
     while (memRead8(at) != 0) {
         text.appendByte(memRead8(at));
         at += 1;
     }
     return text.toString();
+}
+
+// Return an owned copy of the selected subprotocol, or "" if none was.
+export unsafe function protocol(connection: ptr): str {
+    if (connection == 0) { return ""; }
+    return copied(soup_websocket_connection_get_protocol(connection));
 }
 
 export unsafe function isOpen(connection: ptr): bool {
@@ -276,5 +301,30 @@ export unsafe function sendBytes(connection: ptr, data: readonly u8[]): bool {
 }
 
 export unsafe function closeSocket(connection: ptr) {
-    if (isOpen(connection)) { soup_websocket_connection_close(connection, 1000, 0); }
+    if (isOpen(connection)) { soup_websocket_connection_close(connection, 1000, ""); }
+}
+
+// Close with 1000 or an application code from 3000 to 4999. The reason
+// can be empty. libsoup would cut a longer one in the middle.
+export unsafe function closeWith(connection: ptr, code: i64, reason: str): bool {
+    if (!isOpen(connection)) { return false; }
+    if (code != 1000 && (code < 3000 || code > 4999)) { return false; }
+    const n = reason.len();
+    if (n > 123) { return false; }
+    if (n > 0 && g_utf8_validate(reason, n, 0) == 0) { return false; }
+    soup_websocket_connection_close(connection, code as u16, reason);
+    return true;
+}
+
+// The code in the peer's close frame: 1005 if it held none and 0 before
+// the frame arrives.
+export unsafe function closeCode(connection: ptr): i64 {
+    if (connection == 0) { return 0; }
+    return soup_websocket_connection_get_close_code(connection) as i64;
+}
+
+// Return an owned copy of the reason in the peer's close frame.
+export unsafe function closeReason(connection: ptr): str {
+    if (connection == 0) { return ""; }
+    return copied(soup_websocket_connection_get_close_data(connection));
 }
