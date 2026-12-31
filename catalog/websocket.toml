@@ -1,2 +1,3 @@
-latest = "0.1.0"
+latest = "0.2.0"
 "0.1.0" = { git = "https://github.com/luma-lang/library.git", rev = "e142f500edae9f49f1f0f0dae68c16903830435d", subdir = "network/websocket" }
+"0.2.0" = { git = "https://github.com/luma-lang/library.git", rev = "843bfd709baf43c5d38115bc789ce0d6ad8ff8aa", subdir = "network/websocket" }

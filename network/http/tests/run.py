@@ -16,8 +16,8 @@ PACKAGE = Path(__file__).resolve().parents[1]
 HOST = "127.0.0.1"
 HEALTH = b"GET /health HTTP/1.1\r\nHost: localhost\r\n\r\n"
 JSON = b'{"ok":true}\n'
-# The methods that a 405 response lists. main() adds OPTIONS for 0.2.0.
-METHODS = {"GET", "HEAD", "POST"}
+# Methods listed in the Allow header of a 405 response.
+METHODS = {"GET", "HEAD", "OPTIONS", "POST"}
 
 
 def port_number():
@@ -293,7 +293,6 @@ def main():
             luma("install", "--locked", "--offline")
         else:
             luma("install", "--path", PACKAGE)
-            METHODS.add("OPTIONS")
         name = "consumer.exe" if os.name == "nt" else "consumer"
         for mode, flags in (("debug", []), ("release", ["--release"])):
             luma("build", *flags)
@@ -306,21 +305,19 @@ def main():
                 check_memory(port, pid)
             print("PASS", mode, "HTTP routing, fragmented requests, size limits and deadlines")
 
-        # The published 0.1.0 catalog package has no request headers and no OPTIONS.
-        if not args.catalog:
-            shutil.copyfile(PACKAGE / "tests/headers.lm", app / "src/main.lm")
-            for mode, flags in (("debug", []), ("release", ["--release"])):
-                luma("build", *flags)
-                port = port_number()
-                with server(app / "build" / mode / name, port, str(port)) as pid:
-                    exercise_headers(port)
-                    exercise_replies(port)
-                    exercise_options(port)
-                    check_memory(port, pid, last_header)
-                    check_memory(port, pid, full_reply)
-                print("PASS", mode, "request headers by name, repeated, trimmed and absent")
-                print("PASS", mode, "response headers added, repeated, kept with a status and refused")
-                print("PASS", mode, "OPTIONS passed to the handler, without a body, and other methods refused")
+        shutil.copyfile(PACKAGE / "tests/headers.lm", app / "src/main.lm")
+        for mode, flags in (("debug", []), ("release", ["--release"])):
+            luma("build", *flags)
+            port = port_number()
+            with server(app / "build" / mode / name, port, str(port)) as pid:
+                exercise_headers(port)
+                exercise_replies(port)
+                exercise_options(port)
+                check_memory(port, pid, last_header)
+                check_memory(port, pid, full_reply)
+            print("PASS", mode, "request headers by name, repeated, trimmed and absent")
+            print("PASS", mode, "response headers added, repeated, kept with a status and refused")
+            print("PASS", mode, "OPTIONS passed to the handler, without a body, and other methods refused")
 
         # Run the example with the installed package on a port chosen for this test.
         port = port_number()

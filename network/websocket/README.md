@@ -2,15 +2,13 @@
 
 Use [libsoup 3](https://libsoup.gnome.org/libsoup-3.0/) from a Luma
 program that runs a GLib or GTK main loop. This experimental binding
-supports a loopback listener and asynchronous `ws://` and `wss://` clients.
+supports text and binary messages, IPv4 and IPv6 listeners, and
+asynchronous `ws://` and `wss://` clients.
 It runs on Linux x86-64 with the full Luma compiler 0.10.10 or later.
 
-The catalog release `luma install websocket@0.1.0` exchanges text
-messages. Steps 5 to 12 below describe 0.2.0. To use it, put this
-checkout next to your project and run
-`luma install --path ../library/network/websocket` from the project.
-Add the native libraries listed in the example to your application
-manifest.
+Run `luma install websocket` in your project and add the native libraries
+listed below to your application manifest. To pin this release, use
+`luma install websocket@0.2.0`. Binary reads require GLib 2.70 or later.
 
 ## Build the echo example
 
@@ -22,7 +20,7 @@ From the library repository root, run
 luma new webchat
 cp network/websocket/tests/echo.lm webchat/src/main.lm
 cd webchat
-luma install --path ../network/websocket
+luma install websocket
 printf '\n[dependencies.native]\nlibs = ["soup-3.0", "gio-2.0", "gobject-2.0", "glib-2.0"]\n' >> luma.toml
 luma run -- local 9141 ws://127.0.0.1:9141/echo http://luma.invalid
 ```
@@ -136,8 +134,7 @@ By default, tests use loopback sockets and a temporary certificate.
 Pass `--external-listeners` only on an isolated network to test binding
 all IPv4 interfaces and, when available, a non-loopback address.
 
-The tests exercise
-origin matching, certificate rejection and explicit trust, fragmented
+The tests exercise origin matching, certificate rejection and explicit trust, fragmented
 messages, binary data, embedded NULs and size limits. A [second program](tests/binary.lm)
 echoes binary messages between two Luma peers and exchanges them with a
 Python peer over TLS. A [third](tests/protocol.lm) checks subprotocol
@@ -149,4 +146,4 @@ chosen addresses and checks which ones a client can reach. A
 [seventh](tests/close.lm) sends and receives close codes and reasons.
 An [eighth](tests/query.lm) reads the query of the upgrade request, and
 a [ninth](tests/plain.lm) meets peers that offer compression.
-Add `--catalog` to run only the checks for the published 0.1.0 package.
+Add `--catalog` to run all nine programs with the published package.

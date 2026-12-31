@@ -305,7 +305,17 @@ edition = "2026"
 libs = ["soup-3.0", "gio-2.0", "gobject-2.0", "glib-2.0"]
 ''')
     if "--catalog" in sys.argv:
-        subprocess.run(["luma", "install", "websocket@0.1.0"], cwd=root, check=True)
+        import tomllib
+
+        catalog = tomllib.loads((PACKAGE.parents[1] / "catalog/websocket.toml").read_text())
+        version = catalog["latest"]
+        subprocess.run(["luma", "install", "websocket"], cwd=root, check=True)
+        pins = (root / "luma.lock").read_bytes()
+        assert catalog[version]["rev"].encode() in pins
+        subprocess.run(["luma", "install", f"websocket@{version}"], cwd=root, check=True)
+        assert (root / "luma.lock").read_bytes() == pins
+        (root / ".luma").rename(root / "original-cache")
+        subprocess.run(["luma", "install", "--locked"], cwd=root, check=True)
         subprocess.run(["luma", "install", "--locked", "--offline"], cwd=root, check=True)
     else:
         subprocess.run(["luma", "install", "--path", PACKAGE], cwd=root, check=True)
@@ -313,13 +323,11 @@ libs = ["soup-3.0", "gio-2.0", "gobject-2.0", "glib-2.0"]
     for mode, flags in MODES:
         subprocess.run(["luma", "build", *flags], cwd=root, check=True)
         asyncio.run(exercise(root / "build" / mode / "echo", tls, cert))
-    # The published 0.1.0 catalog package has only the text calls.
-    if "--catalog" not in sys.argv:
-        for source, scenario in (("binary.lm", exercise_bytes), ("protocol.lm", exercise_protocols),
-                                 ("limit.lm", exercise_limits), ("listen.lm", exercise_listeners),
-                                 ("trust.lm", exercise_trust), ("close.lm", exercise_closes),
-                                 ("query.lm", exercise_queries), ("plain.lm", exercise_plain)):
-            shutil.copy(PACKAGE / "tests" / source, root / "src/main.lm")
-            for mode, flags in MODES:
-                subprocess.run(["luma", "build", *flags], cwd=root, check=True)
-                asyncio.run(scenario(root / "build" / mode / "echo", tls, cert))
+    for source, scenario in (("binary.lm", exercise_bytes), ("protocol.lm", exercise_protocols),
+                             ("limit.lm", exercise_limits), ("listen.lm", exercise_listeners),
+                             ("trust.lm", exercise_trust), ("close.lm", exercise_closes),
+                             ("query.lm", exercise_queries), ("plain.lm", exercise_plain)):
+        shutil.copy(PACKAGE / "tests" / source, root / "src/main.lm")
+        for mode, flags in MODES:
+            subprocess.run(["luma", "build", *flags], cwd=root, check=True)
+            asyncio.run(scenario(root / "build" / mode / "echo", tls, cert))

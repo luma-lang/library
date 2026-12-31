@@ -101,7 +101,17 @@ edition = "2026"
 libs = ["soup-3.0", "gio-2.0", "gobject-2.0", "glib-2.0"]
 """)
     if "--catalog" in sys.argv:
+        import tomllib
+
+        catalog = tomllib.loads((PACKAGE.parents[1] / "catalog/httpclient.toml").read_text())
+        version = catalog["latest"]
         subprocess.run(["luma", "install", "httpclient"], cwd=root, check=True)
+        pins = (root / "luma.lock").read_bytes()
+        assert catalog[version]["rev"].encode() in pins
+        subprocess.run(["luma", "install", f"httpclient@{version}"], cwd=root, check=True)
+        assert (root / "luma.lock").read_bytes() == pins
+        (root / ".luma").rename(root / "original-cache")
+        subprocess.run(["luma", "install", "--locked"], cwd=root, check=True)
         subprocess.run(["luma", "install", "--locked", "--offline"], cwd=root, check=True)
     else:
         subprocess.run(["luma", "install", "--path", PACKAGE], cwd=root, check=True)
@@ -149,39 +159,37 @@ libs = ["soup-3.0", "gio-2.0", "gobject-2.0", "glib-2.0"]
                 assert 0.20 <= elapsed < 1.5, (path, elapsed)
             print("PASS", mode, "total deadline on stalled headers and a trickling body")
 
-        # The published 0.2.0 catalog package has no request headers.
-        if "--catalog" not in sys.argv:
-            shutil.copy(PACKAGE / "tests/headers.lm", root / "src/main.lm")
-            for mode, flags in MODES:
-                subprocess.run(["luma", "build", *flags], cwd=root, check=True)
-                binary = root / "build" / mode / "fetch"
-                host = plain.removeprefix("http://")
-                for sent, token, other in (((), [], None), (("X-Token", "abc 123"), ["abc 123"], None),
-                                           (("x-token", "one", "X-Other", "", "X-Token", "two"), ["two"], ""),
-                                           (("X-Other", "a\tb", "X-Token", "~!#$%&'*+-.^_`|"), ["~!#$%&'*+-.^_`|"], "a\tb")):
-                    check(binary, plain + "/headers", f"200 token={token} other={other} host={host}", *sent)
-                # Replacing a field frees its full size, including when the case changes.
-                repeated = ("X-Token", "a" * 4096) * 4
-                check(binary, plain + "/headers", f"200 token=['last'] other=keep host={host}",
-                      "X-Other", "keep", *repeated, "x-token", "last")
+        shutil.copy(PACKAGE / "tests/headers.lm", root / "src/main.lm")
+        for mode, flags in MODES:
+            subprocess.run(["luma", "build", *flags], cwd=root, check=True)
+            binary = root / "build" / mode / "fetch"
+            host = plain.removeprefix("http://")
+            for sent, token, other in (((), [], None), (("X-Token", "abc 123"), ["abc 123"], None),
+                                       (("x-token", "one", "X-Other", "", "X-Token", "two"), ["two"], ""),
+                                       (("X-Other", "a\tb", "X-Token", "~!#$%&'*+-.^_`|"), ["~!#$%&'*+-.^_`|"], "a\tb")):
+                check(binary, plain + "/headers", f"200 token={token} other={other} host={host}", *sent)
+            # Replacing a field frees its full size, including when the case changes.
+            repeated = ("X-Token", "a" * 4096) * 4
+            check(binary, plain + "/headers", f"200 token=['last'] other=keep host={host}",
+                  "X-Other", "keep", *repeated, "x-token", "last")
 
-                # Names, values and two separator bytes per field use exactly 16 KiB.
-                names = ("X-A", "X-B", "X-C", "X-D")
-                full = tuple(part for name in names for part in (name, "a" * (4096 - len(name) - 2)))
-                expected = f"200 token=[] other=None host={host}"
-                check(binary, plain + "/headers", expected, *full)
-                check(binary, plain + "/headers", expected, *full, "x-a", full[1])
-                check(binary, plain + "/headers", "invalid", *full, "x-a", full[1] + "b")
-                check(binary, plain + "/headers", "invalid", *full[:-1], full[-1] + "b")
-                check(binary, plain + "/headers", "invalid", *full, "X-E", "", "x-a", "")
-                # A caller can change the stored fields directly.
-                for fields in ("X-Token\n", "X-Token\nvalue", "Host\nother.invalid\n", "X-Token\nvalue\r\n"):
-                    check(binary, plain + "/headers", "invalid", fields)
-                check(binary, secure + "/headers", "certificate", "X-Token", "abc")
-                for name, value in (("", "v"), ("X Token", "v"), ("X-Token:", "v"), ("X-Token", "a\r\nX-Other: b"),
-                                    ("X-Token", "a\nb"), ("X-Token", "caf\u00e9"), ("X-Token", "v" * 4097),
-                                    ("N" * 65, "v"), ("Host", "other.invalid"), ("connection", "keep-alive"),
-                                    ("Content-Length", "5"), ("Transfer-Encoding", "chunked")):
-                    check(binary, plain + "/headers", "invalid", "X-Other", "kept", name, value)
-                    check(binary, plain + "/headers", "invalid", name, value, "X-Other", "added later")
-                print("PASS", mode, "request headers sent, replaced and refused when invalid")
+            # Names, values and two separator bytes per field use exactly 16 KiB.
+            names = ("X-A", "X-B", "X-C", "X-D")
+            full = tuple(part for name in names for part in (name, "a" * (4096 - len(name) - 2)))
+            expected = f"200 token=[] other=None host={host}"
+            check(binary, plain + "/headers", expected, *full)
+            check(binary, plain + "/headers", expected, *full, "x-a", full[1])
+            check(binary, plain + "/headers", "invalid", *full, "x-a", full[1] + "b")
+            check(binary, plain + "/headers", "invalid", *full[:-1], full[-1] + "b")
+            check(binary, plain + "/headers", "invalid", *full, "X-E", "", "x-a", "")
+            # A caller can change the stored fields directly.
+            for fields in ("X-Token\n", "X-Token\nvalue", "Host\nother.invalid\n", "X-Token\nvalue\r\n"):
+                check(binary, plain + "/headers", "invalid", fields)
+            check(binary, secure + "/headers", "certificate", "X-Token", "abc")
+            for name, value in (("", "v"), ("X Token", "v"), ("X-Token:", "v"), ("X-Token", "a\r\nX-Other: b"),
+                                ("X-Token", "a\nb"), ("X-Token", "caf\u00e9"), ("X-Token", "v" * 4097),
+                                ("N" * 65, "v"), ("Host", "other.invalid"), ("connection", "keep-alive"),
+                                ("Content-Length", "5"), ("Transfer-Encoding", "chunked")):
+                check(binary, plain + "/headers", "invalid", "X-Other", "kept", name, value)
+                check(binary, plain + "/headers", "invalid", name, value, "X-Other", "added later")
+            print("PASS", mode, "request headers sent, replaced and refused when invalid")

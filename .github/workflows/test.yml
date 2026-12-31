@@ -75,7 +75,7 @@ jobs:
         if: matrix.version == '0.10.10' || matrix.version == '0.10.11'
         run: |
           sudo apt-get install -y libsoup-3.0-dev glib-networking python3-websockets openssl
-          luma fmt --check network/websocket/src/main.lm network/websocket/tests/echo.lm
+          luma fmt --check network/websocket/src/main.lm network/websocket/tests/*.lm
           /usr/bin/python3 network/websocket/tests/run.py
 
       - name: Exercise bounded HTTP reads and cancellation
@@ -96,6 +96,9 @@ jobs:
           git clone --bare . "$mirror"
           git -C "$mirror" update-ref refs/heads/main "$GITHUB_SHA"
           export GIT_CONFIG_GLOBAL="$RUNNER_TEMP/catalog.gitconfig"
+          # Keep Git maintenance out of temporary caches as tests remove them.
+          git config --global maintenance.auto false
+          git config --global gc.auto 0
           git config --global "url.file://$mirror.insteadOf" https://github.com/luma-lang/library.git
           python3 database/sqlite/tests/run.py --catalog
           if [ "${{ matrix.version }}" = '0.10.10' ]; then
