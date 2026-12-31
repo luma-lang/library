@@ -1,3 +1,4 @@
-latest = "0.2.0"
+latest = "0.3.0"
 "0.1.0" = { git = "https://github.com/luma-lang/library.git", rev = "e3d5c0f0169d11ad2cc19fdde84989e029e22f3f", subdir = "network/httpclient" }
 "0.2.0" = { git = "https://github.com/luma-lang/library.git", rev = "dc1fcc475acc95bee0c70a3f472d57a6393a03e0", subdir = "network/httpclient" }
+"0.3.0" = { git = "https://github.com/luma-lang/library.git", rev = "92c3a98b0069925cc9988deb6a8e36f376a57ce0", subdir = "network/httpclient" }

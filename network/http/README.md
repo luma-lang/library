@@ -56,8 +56,8 @@ Version 0.2.0 adds `header`. Import it and call `header(req, "x-token")`
 for the value of a request header, or `""` if the request has none. The
 name matches in any letter case, and spaces and tabs around the value are
 removed. Repeated fields are joined with `", "`. A value with bytes
-outside printable ASCII reads as `""`. Until the catalog lists 0.2.0,
-install it from a checkout with `luma install --path ../library/network/http`.
+outside printable ASCII reads as `""`. Run `luma install http@0.2.0` to
+pin the release that introduced request and response headers.
 
 ```typescript
 if (header(req, "authorization") != "Bearer " + token) {
@@ -75,7 +75,9 @@ it with 405. A browser sends OPTIONS as a preflight before a cross-origin
 request that has an `Authorization` header, and continues only if the
 reply allows the origin, the method and the header. A handler that routes
 on the path alone answers OPTIONS like a GET, so check the method where
-that matters. There is no 204 status. Reply with an empty `text("")`.
+that matters. Set `origin` to the origin your application allows and
+include `Access-Control-Allow-Origin` on the actual GET response too.
+Return an empty `text("")` for the preflight.
 
 ```typescript
 if (req.method == "OPTIONS" && req.path == "/api") {
@@ -133,10 +135,11 @@ Run `python3 network/http/tests/run.py` from the library checkout with
 applications through loopback sockets. The tests cover fragmentation, UTF-8,
 size limits, deadlines, startup errors and memory use on Linux. A
 [second program](tests/headers.lm) reads request headers, adds response
-headers and answers OPTIONS. `--catalog` checks the published package and
-skips it.
+headers and answers OPTIONS. Add `--catalog` to run the same tests with
+the published release.
 
 Version 0.1.0 was tested on Linux x86-64, Linux ARM64 under QEMU and
 Windows x86-64 under Wine, and its macOS ARM64 and x86-64 examples were
-cross-compiled on Linux. Request and response headers and OPTIONS were
-tested on Linux x86-64.
+cross-compiled on Linux. The 0.2.0 header and OPTIONS tests ran on Linux
+x86-64 and Linux ARM64 under QEMU. The same program cross-compiled for
+Windows x86-64, macOS x86-64 and macOS ARM64.

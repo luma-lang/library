@@ -4,13 +4,13 @@ Each directory with a library manifest is a separate package. Install a release 
 
 | Package | What it does | Requirements |
 | --- | --- | --- |
-| [http](network/http/) | Serves GET, HEAD and POST on loopback with a single request handler | Full Luma 0.10.11 or later, no native dependencies |
-| [httpclient](network/httpclient/) | Reads bounded HTTP and HTTPS responses with a timeout and cancellation | Linux x86-64, Luma 0.10.11 or later, libsoup 3 and GLib |
+| [http](network/http/) | Serves GET, HEAD, OPTIONS and POST on loopback with request and response headers | Full Luma 0.10.11 or later, no native dependencies |
+| [httpclient](network/httpclient/) | Sends GET requests with custom headers, response limits, deadlines and cancellation | Linux x86-64, Luma 0.10.11 or later, libsoup 3 and GLib |
 | [json](data/json/) | Validates JSON, reads typed values and quotes strings | Linux x86-64 and ARM64 tested, Luma 0.10.11 or later |
 | [postgresql](database/postgresql/) | Runs parameterized transactions and reads typed rows through libpq | Experimental. Local path install, Linux x86-64, Luma 0.10.11 or later, a C linker and libpq |
 | [orm](database/orm/) | Maps records to PostgreSQL with generated Luma types and bound parameters | Linux x86-64, Luma 0.10.11 or later and libpq. Model generation uses Python 3.11 or later |
 | [sqlite](database/sqlite/) | Reads typed rows or commits a batch of statements with bound values | Experimental. Linux x86-64, Luma 0.10.7 or later, a C linker and SQLite 3 |
-| [websocket](network/websocket/) | Opens an asynchronous client or a loopback server in a GLib main loop | Experimental. Linux x86-64, Luma 0.10.10 or later, libsoup 3 and GLib |
+| [websocket](network/websocket/) | Exchanges text and binary messages with asynchronous clients and listeners | Experimental. Linux x86-64, Luma 0.10.10 or later, libsoup 3 and GLib 2.70 or later |
 
 ## Run a local HTTP server
 

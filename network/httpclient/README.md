@@ -7,10 +7,8 @@ libsoup 3 and a GIO TLS backend. On Ubuntu install `build-essential`,
 
 ## Read a response
 
-For 0.3.0, put this checkout next to your project and run
-`luma install --path ../library/network/httpclient` from the project.
-The catalog release `luma install httpclient@0.2.0` sends no request
-headers of your own.
+Run `luma install httpclient` in your project. Use
+`luma install httpclient@0.3.0` to pin the first release with request headers.
 
 Add these native libraries to `luma.toml`.
 
@@ -118,5 +116,5 @@ debug and release builds without changing the system trust store.
 The [deadline tests](tests/deadline.lm) include a server that never replies
 during the deadline and one that sends a byte every 50 milliseconds.
 The [header tests](tests/headers.lm) send, replace and refuse request
-headers. Use `--catalog` to test the published 0.2.0 package and locked
-offline install without them.
+headers. Use `--catalog` to repeat the suite with the published package
+and check that the lockfile works offline.
