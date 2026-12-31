@@ -4,9 +4,14 @@ on:
   push:
     branches: [main]
   pull_request:
+    types: [opened, synchronize, reopened, ready_for_review]
 
 permissions:
   contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
 
 jobs:
   sqlite:
@@ -24,12 +29,17 @@ jobs:
           - version: '0.10.11'
             sha256: f1f83a9f608c976f277959d4ce7e2d1e3d0a0afda24f54477280b58a8f50b9b4
     runs-on: ubuntu-latest
-    timeout-minutes: 5
+    timeout-minutes: 15
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0
           persist-credentials: false
+      - name: Check every catalog release against its pinned sources
+        if: matrix.version == '0.10.11'
+        env:
+          CATALOG_BASE: ${{ github.event.pull_request.base.sha || github.event.before }}
+        run: python3 tests/catalog.py
       - name: Install SQLite headers and library
         run: |
           sudo apt-get update
@@ -111,3 +121,31 @@ jobs:
             python3 database/postgresql/tests/run.py --catalog
             python3 database/orm/tests/run.py --catalog
           fi
+
+  review:
+    name: PR preview and Copilot review
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      pull-requests: read
+    steps:
+      - uses: luma-lang/.github/pr-review@0d3897c465dc7f14b2f5923a3707c800a33a44b8
+
+  ready:
+    name: Ready for human review
+    if: always() && github.event_name == 'pull_request'
+    needs: [review, sqlite]
+    runs-on: ubuntu-latest
+    timeout-minutes: 2
+    permissions: {}
+    steps:
+      - name: Require all checks for this revision
+        env:
+          PASSED: ${{ !contains(needs.*.result, 'failure') && !contains(needs.*.result, 'cancelled') && !contains(needs.*.result, 'skipped') }}
+        run: |
+          if [[ "$PASSED" != true ]]; then
+            echo "Review or tests incomplete. Inspect the failed jobs before requesting approval." >> "$GITHUB_STEP_SUMMARY"
+            exit 1
+          fi
+          echo "Checks passed. Read the Copilot findings and review the diff before approving." >> "$GITHUB_STEP_SUMMARY"
