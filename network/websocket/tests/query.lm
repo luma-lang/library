@@ -1,0 +1,68 @@
+import * as ws from "websocket";
+import * as os from "os";
+
+extern "C" function g_main_loop_new(context: ptr, running: i32): ptr;
+extern "C" function g_main_loop_run(loop: ptr);
+extern "C" function g_main_loop_quit(loop: ptr);
+extern "C" function g_main_loop_unref(loop: ptr);
+
+export "C" function onClosed(connection: ptr, loop: ptr) {
+    unsafe { ws.release(connection); }
+}
+
+export "C" function ignore(connection: ptr, kind: i32, bytes: ptr, loop: ptr) {}
+
+// Tell the client which query the listener read.
+export "C" function accepted(server: ptr, message: ptr, path: str, connection: ptr, loop: ptr) {
+    unsafe {
+        assert(path == "/echo");
+        ws.watch(ws.retain(connection), fnPtr(ignore), fnPtr(onClosed), loop);
+        assert(ws.sendText(connection, "query [" + ws.requestQuery(message) + "]"));
+    }
+}
+
+export "C" function reply(connection: ptr, kind: i32, bytes: ptr, loop: ptr) {
+    unsafe {
+        println(ws.readText(kind, bytes));
+        ws.closeSocket(connection);
+    }
+}
+
+export "C" function done(connection: ptr, loop: ptr) {
+    unsafe {
+        ws.release(connection);
+        g_main_loop_quit(loop);
+    }
+}
+
+export "C" function ready(session: ptr, result: ptr, loop: ptr) {
+    unsafe {
+        const connection = ws.finish(session, result);
+        if (connection == 0) {
+            println("rejected");
+            g_main_loop_quit(loop);
+            return;
+        }
+        ws.watch(connection, fnPtr(reply), fnPtr(done), loop);
+    }
+}
+
+// Arguments: the port and the URL to connect to.
+function main() {
+    unsafe {
+        const loop = g_main_loop_new(0, 0);
+        const client = ws.newSession();
+        assert(client != 0);
+        const origin = "http://luma.invalid";
+        let port = 0;
+        try { port = i64.parse(os.argStr(1))?; } catch (e) { os.exit(2); }
+        assert(ws.requestQuery(0) == "");
+        const server = ws.listenLocal(port, "/echo", origin, fnPtr(accepted), loop);
+        assert(server != 0);
+        assert(ws.connectAsync(client, os.argStr(2), origin, fnPtr(ready), loop));
+        g_main_loop_run(loop);
+        ws.release(server);
+        ws.release(client);
+        g_main_loop_unref(loop);
+    }
+}

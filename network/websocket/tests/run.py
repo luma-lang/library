@@ -199,6 +199,15 @@ async def exercise_closes(binary, tls, cert):
     print("PASS", binary.parent.name, "close codes and reasons sent and received, and invalid ones refused")
 
 
+async def exercise_queries(binary, tls, cert):
+    for sent, read in (("?token=abc%20d&x=1", "token=abc%20d&x=1"), ("", ""), ("?", ""), ("?a=b?c=/d", "a=b?c=/d"),
+                       ("?q=%61%62%63%20d&x=%2f%2E%7E", "q=abc%20d&x=%2F.~"),
+                       ("?q=%E0%B8%AA", "q=%E0%B8%AA"), ("?" + "k=v&" * 500, "k=v&" * 500)):
+        port = free_port()
+        await run(binary, port, f"ws://127.0.0.1:{port}/echo{sent}", expected=f"query [{read}]")
+    print("PASS", binary.parent.name, "request queries with escapes, without a query and of 2000 bytes")
+
+
 def outside_address():
     """Return an IPv4 address of this host other than loopback, if it has one."""
     with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
@@ -262,7 +271,8 @@ libs = ["soup-3.0", "gio-2.0", "gobject-2.0", "glib-2.0"]
     if "--catalog" not in sys.argv:
         for source, scenario in (("binary.lm", exercise_bytes), ("protocol.lm", exercise_protocols),
                                  ("limit.lm", exercise_limits), ("listen.lm", exercise_listeners),
-                                 ("trust.lm", exercise_trust), ("close.lm", exercise_closes)):
+                                 ("trust.lm", exercise_trust), ("close.lm", exercise_closes),
+                                 ("query.lm", exercise_queries)):
             shutil.copy(PACKAGE / "tests" / source, root / "src/main.lm")
             for mode, flags in MODES:
                 subprocess.run(["luma", "build", *flags], cwd=root, check=True)

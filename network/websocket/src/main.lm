@@ -3,6 +3,8 @@
 extern "C" function soup_server_new(first: ptr): ptr;
 extern "C" function soup_server_listen_local(server: ptr, port: u32, options: i32, error: ptr): i32;
 extern "C" function soup_server_listen(server: ptr, address: ptr, options: i32, error: ptr): i32;
+extern "C" function soup_server_message_get_uri(message: ptr): ptr;
+extern "C" function g_uri_get_query(uri: ptr): ptr;
 extern "C" function g_inet_socket_address_new_from_string(address: str, port: u32): ptr;
 extern "C" function soup_server_add_websocket_handler(server: ptr, path: str, origin: str, protocols: ptr, cb: ptr, data: ptr, destroy: ptr);
 extern "C" function soup_session_new(): ptr;
@@ -270,6 +272,15 @@ unsafe function copied(from: ptr): str {
         at += 1;
     }
     return text.toString();
+}
+
+// Copy the normalized query from the request URI during the server
+// callback. GLib may decode unreserved characters and uppercase escapes.
+export unsafe function requestQuery(message: ptr): str {
+    if (message == 0) { return ""; }
+    const uri = soup_server_message_get_uri(message);
+    if (uri == 0) { return ""; }
+    return copied(g_uri_get_query(uri));
 }
 
 // Return an owned copy of the selected subprotocol, or "" if none was.

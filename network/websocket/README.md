@@ -6,7 +6,7 @@ supports a loopback listener and asynchronous `ws://` and `wss://` clients.
 It runs on Linux x86-64 with the full Luma compiler 0.10.10 or later.
 
 The catalog release `luma install websocket@0.1.0` exchanges text
-messages. Steps 5 to 10 below describe 0.2.0. To use it, put this
+messages. Steps 5 to 11 below describe 0.2.0. To use it, put this
 checkout next to your project and run
 `luma install --path ../library/network/websocket` from the project.
 Add the native libraries listed in the example to your application
@@ -113,6 +113,12 @@ Run these operations on a single GLib main context.
     `closeCode(connection)` returns the code that the peer sent, or 1005
     if its close frame held none. `closeReason(connection)` returns an
     owned copy of the peer's reason.
+11. Inside the server callback, `requestQuery(message)` returns an owned
+    copy of the query from the request URI, without the question mark.
+    GLib normalizes the query. For example, `?q=%61%2f` becomes `q=a%2F`.
+    Use a different source if you need the exact bytes sent by the peer.
+    A missing query returns an empty string. The request message is
+    valid only inside the callback.
 
 The binding does not provide authentication, delivery acknowledgments,
 persistent queues or a TLS server. Refer to the [server callback](https://libsoup.gnome.org/libsoup-3.0/callback.ServerWebsocketCallback.html)
@@ -138,4 +144,5 @@ and messages split into frames. A [fifth](tests/listen.lm) listens on
 chosen addresses and checks which ones a client can reach. A
 [sixth](tests/trust.lm) connects with a private certificate file, and a
 [seventh](tests/close.lm) sends and receives close codes and reasons.
+An [eighth](tests/query.lm) reads the query of the upgrade request.
 Add `--catalog` to run only the checks for the published 0.1.0 package.
