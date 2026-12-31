@@ -1,6 +1,6 @@
 # Luma libraries
 
-Each directory with a library manifest is a separate package. Install a release from the [catalog](catalog/), choose a Git repository or use a local checkout with the [full Luma compiler](https://luma.mindhas403.dev/learn/get-started/).
+Each directory with a library manifest is a separate package. Install a release from the [catalog](catalog/), choose a Git repository or use a local checkout with the [full Luma compiler](https://luma-lang.org/learn/get-started/).
 
 | Package | What it does | Requirements |
 | --- | --- | --- |
@@ -68,4 +68,4 @@ Choose a directory such as `database/sqlite`. Give the package its own `luma.tom
 
 To test the SQLite package on Linux x86-64, run `python3 database/sqlite/tests/run.py` from this directory. It installs the package into a temporary project, creates a database and checks debug and release builds. With Luma 0.10.8 or later, add `--git` to test a pinned checkout of the current commit. With Luma 0.10.9 or later and Python 3.11 or later, use `--catalog` to test both named installs against the published catalog.
 
-[Package guide](https://luma.mindhas403.dev/learn/libraries/) · [Compiler](https://github.com/luma-lang/luma) · [MIT license](LICENSE)
+[Package guide](https://luma-lang.org/learn/libraries/) · [Compiler](https://github.com/luma-lang/luma) · [MIT license](LICENSE)
