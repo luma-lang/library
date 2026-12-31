@@ -16,6 +16,8 @@ PACKAGE = Path(__file__).resolve().parents[1]
 HOST = "127.0.0.1"
 HEALTH = b"GET /health HTTP/1.1\r\nHost: localhost\r\n\r\n"
 JSON = b'{"ok":true}\n'
+# The methods that a 405 response lists. main() adds OPTIONS for 0.2.0.
+METHODS = {"GET", "HEAD", "POST"}
 
 
 def port_number():
@@ -71,7 +73,7 @@ def request(port, *parts, code=200, expected=None, mime=None, pause=0.02, sent=N
     if mime:
         assert "Content-Type" in fields and fields.get_content_type() == mime, header
     if code == 405:
-        assert {m.strip() for m in fields["Allow"].split(",")} == {"GET", "HEAD", "POST"}, header
+        assert {m.strip() for m in fields["Allow"].split(",")} == METHODS, header
     if sent is not None:
         # Exactly these headers besides the four that every response has.
         usual = {"connection", "content-type", "content-length", "allow"}
@@ -224,6 +226,32 @@ def exercise_replies(port):
     reply(port, b"X-Token", b"abc")
 
 
+def exercise_options(port):
+    """A browser sends OPTIONS before a cross-origin request that has an Authorization header."""
+    asked = (b"Host: local\r\nOrigin: http://luma.invalid\r\nAccess-Control-Request-Method: GET\r\n"
+             b"Access-Control-Request-Headers: authorization\r\n\r\n")
+    allowed = [("Access-Control-Allow-Origin", "http://luma.invalid"), ("Access-Control-Allow-Methods", "GET"),
+               ("Access-Control-Allow-Headers", "Authorization")]
+    request(port, b"OPTIONS /cors HTTP/1.1\r\n" + asked, expected=b"", sent=allowed)
+    # The same path still answers GET, with the headers of that route.
+    request(port, b"GET /cors HTTP/1.1\r\n" + asked, expected=b"ok\n",
+            sent=[("Access-Control-Allow-Origin", "http://luma.invalid"), ("Vary", "Origin")])
+
+    host = b" HTTP/1.1\r\nHost: local\r\n"
+    request(port, b"OPTIONS /method?a=1" + host + b"\r\n", expected=b"OPTIONS /method a=1 []", sent=[])
+    request(port, b"OPTIONS /method" + host + b"Content-Length: 0\r\n\r\n", expected=b"OPTIONS /method  []")
+    request(port, b"OPTIONS /method HTTP/1.0\r\n\r\n", expected=b"OPTIONS /method  []")
+    request(port, b"OPTIONS /missing" + host + b"\r\n", code=404)
+    # Like GET and HEAD, OPTIONS takes no body, and the asterisk form has no path to route.
+    request(port, b"OPTIONS /method" + host + b"Content-Length: 1\r\n\r\nx", code=400)
+    request(port, b"OPTIONS *" + host + b"\r\n", code=400)
+    request(port, b"OPTIONS /method" + host + b"Transfer-Encoding: chunked\r\n\r\n", code=400)
+    request(port, b"OPTIONS /method" + host + b"Expect: 100-continue\r\n\r\n", code=417)
+    request(port, b"OPTIONS /method" + host[:-2], code=408)
+    for method in (b"OPTION", b"OPTIONSS", b"options", b"Options", b"PUT", b"DELETE", b"PATCH", b"TRACE", b"CONNECT"):
+        assert request(port, method + b" /method" + host + b"\r\n", code=405)
+
+
 def check_memory(port, pid, probe=echo_body):
     status = Path(f"/proc/{pid}/status")
     if not status.exists():
@@ -265,6 +293,7 @@ def main():
             luma("install", "--locked", "--offline")
         else:
             luma("install", "--path", PACKAGE)
+            METHODS.add("OPTIONS")
         name = "consumer.exe" if os.name == "nt" else "consumer"
         for mode, flags in (("debug", []), ("release", ["--release"])):
             luma("build", *flags)
@@ -277,7 +306,7 @@ def main():
                 check_memory(port, pid)
             print("PASS", mode, "HTTP routing, fragmented requests, size limits and deadlines")
 
-        # The published 0.1.0 catalog package has no request headers.
+        # The published 0.1.0 catalog package has no request headers and no OPTIONS.
         if not args.catalog:
             shutil.copyfile(PACKAGE / "tests/headers.lm", app / "src/main.lm")
             for mode, flags in (("debug", []), ("release", ["--release"])):
@@ -286,10 +315,12 @@ def main():
                 with server(app / "build" / mode / name, port, str(port)) as pid:
                     exercise_headers(port)
                     exercise_replies(port)
+                    exercise_options(port)
                     check_memory(port, pid, last_header)
                     check_memory(port, pid, full_reply)
                 print("PASS", mode, "request headers by name, repeated, trimmed and absent")
                 print("PASS", mode, "response headers added, repeated, kept with a status and refused")
+                print("PASS", mode, "OPTIONS passed to the handler, without a body, and other methods refused")
 
         # Run the example with the installed package on a port chosen for this test.
         port = port_number()

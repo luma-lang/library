@@ -3,6 +3,7 @@ import * as os from "os";
 
 // GET /header?name returns the value of that request header. POST /reply?count
 // with a name, a line feed and a value adds that response header count times.
+// OPTIONS /cors answers a preflight and /method returns what the handler received.
 function main() {
     let port = 0;
     try { port = i64.parse(os.argStr(1))?; } catch (err) { os.exit(2); }
@@ -12,6 +13,11 @@ function main() {
         if (req.path == "/secret") {
             if (header(req, "Authorization") != "Bearer s3cret") { return withStatus(401, text("no\n")); }
             return text("yes\n");
+        }
+        if (req.path == "/method") { return text(req.method + " " + req.path + " " + req.query + " [" + req.body + "]"); }
+        if (req.method == "OPTIONS" && req.path == "/cors") {
+            const allowed = withHeader(text(""), "Access-Control-Allow-Origin", "http://luma.invalid");
+            return withHeader(withHeader(allowed, "Access-Control-Allow-Methods", "GET"), "Access-Control-Allow-Headers", "Authorization");
         }
         if (req.path == "/cors") {
             return withHeader(withHeader(text("ok\n"), "Access-Control-Allow-Origin", "http://luma.invalid"), "Vary", "Origin");

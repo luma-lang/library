@@ -47,7 +47,7 @@ handler receives these fields.
 
 | Field | Value |
 | --- | --- |
-| `req.method` | `"GET"`, `"HEAD"` or `"POST"` |
+| `req.method` | `"GET"`, `"HEAD"`, `"POST"` or, from 0.2.0, `"OPTIONS"` |
 | `req.path` | `"/search"` |
 | `req.query` | `"q=red%20shoes"`, or `""` if absent |
 | `req.body` | UTF-8 text for POST, otherwise `""` |
@@ -69,6 +69,21 @@ The path and query preserve percent escapes. Routes match the conditions
 you write. Check the method before performing any work specific to POST.
 HEAD runs the handler and returns the headers and content length without
 writing a body.
+
+Version 0.2.0 also passes OPTIONS to the handler. Version 0.1.0 answered
+it with 405. A browser sends OPTIONS as a preflight before a cross-origin
+request that has an `Authorization` header, and continues only if the
+reply allows the origin, the method and the header. A handler that routes
+on the path alone answers OPTIONS like a GET, so check the method where
+that matters. There is no 204 status. Reply with an empty `text("")`.
+
+```typescript
+if (req.method == "OPTIONS" && req.path == "/api") {
+    const allowed = withHeader(text(""), "Access-Control-Allow-Origin", origin);
+    return withHeader(withHeader(allowed, "Access-Control-Allow-Methods", "GET"),
+        "Access-Control-Allow-Headers", "Authorization");
+}
+```
 
 - `text(body)` returns UTF-8 plain text with status 200.
 - `json(body)` sends an already serialized JSON string with status 200.
@@ -101,7 +116,8 @@ authentication other than what a handler checks.
   line endings. HTTP/1.1 requires one nonempty Host field. Headers including
   the request line and final blank line can total up to 8,192 bytes.
 - POST requires one decimal Content-Length, from 0 through 65,536 bytes.
-  GET and HEAD accept no body. Invalid UTF-8, NUL bytes, repeated lengths,
+  GET, HEAD and OPTIONS accept no body, and the server does not accept
+  `OPTIONS *`. Invalid UTF-8, NUL bytes, repeated lengths,
   transfer codings and Expect headers are rejected.
 - `serve` gives the client five seconds to send the complete request.
   Import `serveWithTimeout` and call `serveWithTimeout(8080, 1500, (req) => text(req.path))`
@@ -116,10 +132,11 @@ Run `python3 network/http/tests/run.py` from the library checkout with
 `luma` on PATH. This installs the local package and checks debug and release
 applications through loopback sockets. The tests cover fragmentation, UTF-8,
 size limits, deadlines, startup errors and memory use on Linux. A
-[second program](tests/headers.lm) reads request headers and adds
-response headers. `--catalog` checks the published package and skips it.
+[second program](tests/headers.lm) reads request headers, adds response
+headers and answers OPTIONS. `--catalog` checks the published package and
+skips it.
 
 Version 0.1.0 was tested on Linux x86-64, Linux ARM64 under QEMU and
 Windows x86-64 under Wine, and its macOS ARM64 and x86-64 examples were
-cross-compiled on Linux. Request and response headers were tested on
-Linux x86-64.
+cross-compiled on Linux. Request and response headers and OPTIONS were
+tested on Linux x86-64.

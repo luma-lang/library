@@ -88,7 +88,7 @@ function reply(fd: i64, code: i64, body: str, isJson: bool, head: bool, fields: 
     out.append("HTTP/1.1 ");
     out.append(statusLine(code));
     out.append("\r\nConnection: close\r\n");
-    if (code == 405) { out.append("Allow: GET, HEAD, POST\r\n"); }
+    if (code == 405) { out.append("Allow: GET, HEAD, OPTIONS, POST\r\n"); }
     if (isJson) {
         out.append("Content-Type: application/json\r\n");
     } else {
@@ -197,7 +197,7 @@ function bodyLength(headers: str, start: i64, method: str, needHost: bool): i64 
         if (length > 65536) { return -413; }
         return length;
     }
-    if (method != "GET" && method != "HEAD") { return -405; }
+    if (method != "GET" && method != "HEAD" && method != "OPTIONS") { return -405; }
     if (length > 0) { return -400; }
     return 0;
 }
