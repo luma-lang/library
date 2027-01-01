@@ -103,6 +103,8 @@ client.getWithin("http://127.0.0.1:8080/health", policy, 5000, body)
 `withHeader(policy, name, value)` returns a new policy and works with
 `getWith`, `getWithin` and `postWithin`. Names are case-insensitive.
 Setting `x-token` replaces any earlier `X-Token` value in the new policy.
+When several calls need the same headers, construct the policy once and
+reuse it. The client validates its fields in place on each request.
 
 - A name is an HTTP token of up to 64 bytes. The value holds up to 4096
   bytes of printable ASCII, spaces and tabs.
@@ -161,5 +163,7 @@ during the deadline and one that sends a byte every 50 milliseconds.
 The [header tests](tests/headers.lm) send, replace and refuse request
 headers. The [POST tests](tests/post.lm) cover forms, empty and binary
 bodies, redirects, lost responses, response limits and stalled uploads.
+On Linux, the [reuse test](tests/reuse.lm) checks resident memory while
+sending repeated GET and POST requests with a single header policy.
 Use `--catalog` to test the published package and offline lockfile restore.
 The POST tests run for local installs and catalog versions 0.4.0 and later.

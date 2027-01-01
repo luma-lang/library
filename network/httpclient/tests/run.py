@@ -3,6 +3,7 @@ from contextlib import contextmanager
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import os
 from pathlib import Path
+from select import select
 import shutil
 import ssl
 import subprocess
@@ -29,6 +30,9 @@ class Handler(BaseHTTPRequestHandler):
             self.close_connection = True
             return
         data = self.rfile.read(int(self.headers["Content-Length"]))
+        if self.path == "/reuse":
+            self.do_GET()
+            return
         self.server.posts.append((self.path, self.headers, data))
         if self.path == "/drop":
             self.close_connection = True
@@ -49,6 +53,13 @@ class Handler(BaseHTTPRequestHandler):
         self.wfile.write(body)
 
     def do_GET(self):
+        if self.path == "/reuse":
+            ok = all(self.headers.get(name) == "x" * 4096 for name in ("X-A", "X-B", "X-C"))
+            self.send_response(204 if ok else 400)
+            self.send_header("Content-Length", "0")
+            self.send_header("Connection", "close")
+            self.end_headers()
+            return
         if self.path == "/stall":
             time.sleep(3)
             return
@@ -156,6 +167,27 @@ def check_post(binary, plain, secure, posts):
         assert 0.20 <= elapsed < 2.0, (path, elapsed)
 
 
+def check_reuse(binary, plain, method):
+    # Sample at the same point after each batch, with the client idle.
+    samples = []
+    with subprocess.Popen([binary, plain + "/reuse", method, "x" * 4096],
+                          stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True) as proc:
+        try:
+            status = Path(f"/proc/{proc.pid}/status")
+            for batch in range(6):
+                assert select([proc.stdout], [], [], 15)[0], "client stalled"
+                assert proc.stdout.readline().strip() == str(batch)
+                samples.append(int(status.read_text().split("VmRSS:")[1].split()[0]))
+                proc.stdin.write("\n")
+                proc.stdin.flush()
+            assert proc.wait(timeout=5) == 0
+        finally:
+            if proc.poll() is None:
+                proc.kill()
+    assert max(samples) - min(samples) < 3072, (method, samples)
+    print(method, "RSS in KiB after each 96 requests", samples)
+
+
 with tempfile.TemporaryDirectory() as tmp:
     root = Path(tmp)
     (root / "src").mkdir()
@@ -238,6 +270,9 @@ libs = ["soup-3.0", "gio-2.0", "gobject-2.0", "glib-2.0"]
                                        (("x-token", "one", "X-Other", "", "X-Token", "two"), ["two"], ""),
                                        (("X-Other", "a\tb", "X-Token", "~!#$%&'*+-.^_`|"), ["~!#$%&'*+-.^_`|"], "a\tb")):
                 check(binary, plain + "/headers", f"200 token={token} other={other} host={host}", *sent)
+            # The longest allowed name and value fill the native scratch buffer.
+            check(binary, plain + "/headers", f"200 token=[] other=None host={host}",
+                  "N" * 64, "v" * 4096)
             # Replacing a field frees its full size, including when the case changes.
             repeated = ("X-Token", "a" * 4096) * 4
             check(binary, plain + "/headers", f"200 token=['last'] other=keep host={host}",
@@ -270,3 +305,10 @@ libs = ["soup-3.0", "gio-2.0", "gobject-2.0", "glib-2.0"]
                 subprocess.run(["luma", "build", *flags], cwd=root, check=True)
                 check_post(root / "build" / mode / "fetch", plain, secure, posts)
                 print("PASS", mode, "POST bytes, headers, single send, limits and deadlines")
+
+            if Path("/proc/self/status").exists():
+                shutil.copy(PACKAGE / "tests/reuse.lm", root / "src/main.lm")
+                for mode, flags in MODES:
+                    subprocess.run(["luma", "build", *flags], cwd=root, check=True)
+                    for method in ("GET", "POST"):
+                        check_reuse(root / "build" / mode / "fetch", plain, method)

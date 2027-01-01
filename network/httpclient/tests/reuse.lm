@@ -1,0 +1,35 @@
+import * as client from "httpclient";
+import * as fs from "fs";
+import * as os from "os";
+
+// Reuse the same policy and vectors. Only the first batch should pay
+// for initializing the networking stack and allocating the buffers.
+function main() {
+    const url = os.argStr(1);
+    const post = os.argStr(2) == "POST";
+    const padding = os.argStr(3);
+    let policy = client.withHeader(client.limits(3, 0), "Content-Type", "text/plain");
+    policy = client.withHeader(policy, "X-A", padding);
+    policy = client.withHeader(policy, "X-B", padding);
+    policy = client.withHeader(policy, "X-C", padding);
+    let data = Vec<u8>.new();
+    let out = Vec<u8>.new();
+    for (const batch of 0..6) {
+        for (const i of 0..96) {
+            if (post) {
+                switch (client.postWithin(url, policy, 3000, data, out)) {
+                    case ok(status): assert(status == 204);
+                    case err(e): panic(client.errorName(e));
+                }
+            } else {
+                switch (client.getWithin(url, policy, 3000, out)) {
+                    case ok(status): assert(status == 204);
+                    case err(e): panic(client.errorName(e));
+                }
+            }
+            assert(out.isEmpty());
+        }
+        println(batch);
+        if (fs.readLine() == null) { return; }
+    }
+}

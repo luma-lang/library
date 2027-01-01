@@ -14,7 +14,7 @@ extern "C" function soup_message_get_status(message: ptr): u32;
 extern "C" function soup_message_get_request_headers(message: ptr): ptr;
 extern "C" function soup_message_get_response_headers(message: ptr): ptr;
 extern "C" function soup_message_headers_get_one(headers: ptr, name: str): ptr;
-extern "C" function soup_message_headers_replace(headers: ptr, name: str, value: str);
+extern "C" function soup_message_headers_replace(headers: ptr, name: ptr, value: ptr);
 extern "C" function soup_message_headers_get_content_length(headers: ptr): i64;
 extern "C" function g_bytes_new(data: ptr, size: u64): ptr;
 extern "C" function g_bytes_unref(bytes: ptr);
@@ -136,71 +136,84 @@ function validToken(value: str, start: i64, end: i64): bool {
     return true;
 }
 
-// libsoup sets the headers that frame the request.
-function validName(name: str): bool {
-    if (name.len() > 64 || !validToken(name, 0, name.len())) { return false; }
-    const lower = name.toLower();
-    return lower != "host" && lower != "connection" && lower != "content-length" && lower != "transfer-encoding";
+function lower(c: u8): u8 {
+    if (c >= 65 && c <= 90) { return (c + 32) as u8; }
+    return c;
 }
 
-// A value holds printable ASCII, spaces and tabs, so it cannot start
-// another header line.
-function validValue(value: str): bool {
-    const n = value.len();
-    if (n > 4096) { return false; }
-    for (const i of 0..n) {
-        const c = value[i];
+function matches(fields: str, start: i64, end: i64, name: str): bool {
+    if (end - start != name.len()) { return false; }
+    for (const i of 0..name.len()) {
+        if (lower(fields[start + i]) != lower(name[i])) { return false; }
+    }
+    return true;
+}
+
+// libsoup sets the headers that frame the request.
+function validName(fields: str, start: i64, end: i64): bool {
+    if (end - start > 64 || !validToken(fields, start, end)) { return false; }
+    return !matches(fields, start, end, "host") && !matches(fields, start, end, "connection")
+    && !matches(fields, start, end, "content-length") && !matches(fields, start, end, "transfer-encoding");
+}
+
+function validValue(fields: str, start: i64, end: i64): bool {
+    if (end - start > 4096) { return false; }
+    for (const i of start..end) {
+        const c = fields[i];
         if (c != 9 && (c < 32 || c > 126)) { return false; }
     }
     return true;
 }
 
-// Check the media type itself. withHeader checks the entire field value,
-// including any caller-supplied parameters, and charges the header budget.
-function validMediaType(value: str): bool {
-    const slash = value.indexOf("/") ?? -1;
-    const end = value.indexOf(";") ?? value.len();
-    return validToken(value, 0, slash) && validToken(value, slash + 1, end);
+// Validate type/subtype. The caller supplies the optional parameters.
+function validMediaType(fields: str, start: i64, end: i64): bool {
+    let slash = start;
+    while (slash < end && fields[slash] != 47) { slash += 1; }
+    if (slash == end || !validToken(fields, start, slash)) { return false; }
+    let stop = slash + 1;
+    while (stop < end && fields[stop] != 59) { stop += 1; }
+    return validToken(fields, slash + 1, stop);
 }
 
 function validLimits(policy: Limits): bool {
     return policy.bytes >= 0 && policy.bytes <= 16777216 && policy.seconds >= 1 && policy.seconds <= 3600 && policy.fields.len() <= 16384;
 }
 
-// A stored field ends with a newline, so the final split item must be empty.
-function validFields(fields: readonly str[], post: bool): bool {
+// Scan stored name/value lines in place. Splitting or lowercasing them
+// produces immutable strings that accumulate across calls in FFI programs.
+struct Field {
+    value: i64,
+    end: i64,
+}
+
+function fieldAt(fields: str, start: i64): Field {
+    const invalid = Field { value: -1, end: -1 };
     const n = fields.len();
-    if (n % 2 == 0 || fields[n - 1] != "") { return false; }
-    let at = 0;
-    let hasType = false;
-    while (at + 1 < n) {
-        if (!validName(fields[at]) || !validValue(fields[at + 1])) { return false; }
-        if (post && fields[at].toLower() == "content-type") {
-            if (hasType || !validMediaType(fields[at + 1])) { return false; }
-            hasType = true;
-        }
-        at += 2;
-    }
-    return !post || hasType;
+    let sep = start;
+    while (sep < n && fields[sep] != 10) { sep += 1; }
+    if (sep == n || !validName(fields, start, sep)) { return invalid; }
+    let end = sep + 1;
+    while (end < n && fields[end] != 10) { end += 1; }
+    if (end == n || !validValue(fields, sep + 1, end)) { return invalid; }
+    return Field { value: sep + 1, end: end };
 }
 
 // Keep only the last value of a field. Charge the 16 KiB budget for
 // the resulting policy, including two newline separators per field.
 export function withHeader(policy: Limits, name: str, value: str): Limits {
-    if (!validLimits(policy) || !validName(name) || !validValue(value)) { return limits(0, -1); }
-    const fields = policy.fields.split("\n");
-    if (!validFields(fields, false)) { return limits(0, -1); }
-    const wanted = name.toLower();
+    if (!validLimits(policy) || !validName(name, 0, name.len()) || !validValue(value, 0, value.len())) {
+        return limits(0, -1);
+    }
+    const fields = policy.fields;
     let kept = StringBuilder.new();
     let at = 0;
-    while (at + 1 < fields.len()) {
-        if (fields[at].toLower() != wanted) {
-            kept.append(fields[at]);
-            kept.append("\n");
-            kept.append(fields[at + 1]);
-            kept.append("\n");
+    while (at < fields.len()) {
+        const field = fieldAt(fields, at);
+        if (field.end < 0) { return limits(0, -1); }
+        if (!matches(fields, at, field.value - 1, name)) {
+            for (const i of at..(field.end + 1)) { kept.appendByte(fields[i]); }
         }
-        at += 2;
+        at = field.end + 1;
     }
     if (kept.len() + name.len() + value.len() + 2 > 16384) { return limits(0, -1); }
     kept.append(name);
@@ -208,6 +221,29 @@ export function withHeader(policy: Limits, name: str, value: str): Limits {
     kept.append(value);
     kept.append("\n");
     return Limits { seconds: policy.seconds, bytes: policy.bytes, fields: kept.toString() };
+}
+
+unsafe function applyFields(headers: ptr, fields: str, post: bool): bool {
+    // One validated field fits in 64 + 1 + 4096 + 1 bytes. libsoup copies
+    // both C strings on replacement so the next field can reuse the buffer.
+    let pair: u8[4162] = [0; 4162];
+    let at = 0;
+    let hasType = false;
+    while (at < fields.len()) {
+        const field = fieldAt(fields, at);
+        if (field.end < 0) { return false; }
+        if (post && matches(fields, at, field.value - 1, "content-type")) {
+            if (hasType || !validMediaType(fields, field.value, field.end)) { return false; }
+            hasType = true;
+        }
+        for (const i of at..field.end) { pair[i - at] = fields[i]; }
+        const value = field.value - at;
+        pair[value - 1] = 0;
+        pair[field.end - at] = 0;
+        soup_message_headers_replace(headers, addrOf(pair[0]), addrOf(pair[value]));
+        at = field.end + 1;
+    }
+    return !post || hasType;
 }
 
 // libsoup can requeue a 421 response even on a fresh connection. Handle
@@ -242,8 +278,6 @@ unsafe function requestWith(transfer: Transfer, policy: Limits, token: ptr, mut 
     if (!validLimits(policy)) { return err(HttpError.Invalid); }
     if (!url.startsWith("https://") && !url.startsWith("http://")) { return err(HttpError.Invalid); }
     if (ca != "" && !ca.startsWith("/")) { return err(HttpError.Invalid); }
-    const fields = policy.fields.split("\n");
-    if (!validFields(fields, payload != 0)) { return err(HttpError.Invalid); }
     let method = "GET";
     if (payload != 0) { method = "POST"; }
     const message = soup_message_new(method, url);
@@ -258,10 +292,9 @@ unsafe function requestWith(transfer: Transfer, policy: Limits, token: ptr, mut 
         g_signal_connect_data(message, "restarted", fnPtr(httpclientStopReplay), token, 0, 0);
         soup_message_set_request_body_from_bytes(message, 0, payload);
     }
-    let at = 0;
-    while (at + 1 < fields.len()) {
-        soup_message_headers_replace(soup_message_get_request_headers(message), fields[at], fields[at + 1]);
-        at += 2;
+    if (!applyFields(soup_message_get_request_headers(message), policy.fields, payload != 0)) {
+        g_object_unref(message);
+        return err(HttpError.Invalid);
     }
     const session = soup_session_new();
     if (session == 0) {
