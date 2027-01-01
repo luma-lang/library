@@ -32,7 +32,7 @@ Follow the package links for platform support, native dependencies and examples.
 | Package | What it does | Native dependencies |
 | --- | --- | --- |
 | [http](network/http/) | Serves requests on the loopback interface | None |
-| [httpclient](network/httpclient/) | Sends GET requests with headers, deadlines and response limits | libsoup 3, GLib and a GIO TLS backend |
+| [httpclient](network/httpclient/) | Sends GET and binary POST requests with headers, deadlines and response limits | libsoup 3, GLib and a GIO TLS backend |
 | [websocket](network/websocket/) | Sends and receives text and binary messages asynchronously | libsoup 3 and GLib |
 | [json](data/json/) | Validates JSON, reads typed values and quotes strings | None |
 | [sqlite](database/sqlite/) | Reads rows and runs transactions with bound values | SQLite 3 |
