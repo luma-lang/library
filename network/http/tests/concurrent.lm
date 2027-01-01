@@ -1,0 +1,28 @@
+import { serveOn, text, json, header, withHeader, notFound } from "http";
+import * as os from "os";
+
+function main() {
+    let port = 0;
+    let timeout = 0;
+    try {
+        port = i64.parse(os.argStr(2))?;
+        timeout = i64.parse(os.argStr(3))?;
+    } catch (err) { os.exit(2); }
+    let large = StringBuilder.new();
+    for (const i of 0..65536) { large.appendByte(120); }
+    const body = large.toString();
+    const code = serveOn(os.argStr(1), port, timeout, (req) => {
+        if (req.path == "/health") { return json("{\"ok\":true}\n"); }
+        if (req.path == "/echo") { return text(req.body); }
+        if (req.path == "/large") { return text(body); }
+        if (req.path == "/oversize") { return text(body + "!"); }
+        if (req.path == "/fields") {
+            let result = text("ok");
+            result.fields = body;
+            return result;
+        }
+        if (req.path == "/header") { return withHeader(text(req.query), "X-V", header(req, "x-v")); }
+        return notFound();
+    });
+    os.exit(code);
+}

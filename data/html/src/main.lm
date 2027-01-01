@@ -1,0 +1,533 @@
+// Nodes are in document order. Each subtree occupies [index, after).
+// Only the root retains the input. Elements and text use byte ranges.
+// An empty element name marks a generated tbody or tr.
+enum Kind {
+    Root, Text, Raw, Element, Void, Rule, Script, Style, Title, Textarea,
+    Table, Section, Row, Cell, Paragraph, Block, List, Item, Select, Group, Option
+}
+
+struct HtmlNode {
+    source: str;
+    kind: Kind;
+    parent: i64;
+    depth: i64;
+    start: i64;
+    end: i64;
+    attrsEnd: i64;
+    after: i64;
+}
+
+function lower(c: u8): u8 {
+    if (c >= 65 && c <= 90) { return (c + 32) as u8; }
+    return c;
+}
+
+function letter(c: u8): bool { return lower(c) >= 97 && lower(c) <= 122; }
+function space(c: u8): bool { return c == 32 || c == 9 || c == 10 || c == 12 || c == 13; }
+function delimiter(c: u8): bool { return space(c) || c == 47 || c == 62; }
+
+function matches(b: Vec<u8>, start: i64, end: i64, name: str): bool {
+    if (end - start != name.len()) { return false; }
+    for (const i of 0..(end - start)) {
+        if (lower(b[start + i]) != lower(name[i])) { return false; }
+    }
+    return true;
+}
+
+function classify(b: Vec<u8>, i: i64, j: i64): Kind {
+    if (matches(b, i, j, "table")) { return Kind.Table; }
+    if (matches(b, i, j, "tbody") || matches(b, i, j, "thead") || matches(b, i, j, "tfoot")) { return Kind.Section; }
+    if (matches(b, i, j, "tr")) { return Kind.Row; }
+    if (matches(b, i, j, "td") || matches(b, i, j, "th")) { return Kind.Cell; }
+    if (matches(b, i, j, "p")) { return Kind.Paragraph; }
+    if (matches(b, i, j, "li")) { return Kind.Item; }
+    if (matches(b, i, j, "ul") || matches(b, i, j, "ol") || matches(b, i, j, "menu")) { return Kind.List; }
+    if (matches(b, i, j, "option")) { return Kind.Option; }
+    if (matches(b, i, j, "select") || matches(b, i, j, "datalist")) { return Kind.Select; }
+    if (matches(b, i, j, "optgroup")) { return Kind.Group; }
+    if (matches(b, i, j, "script")) { return Kind.Script; }
+    if (matches(b, i, j, "style")) { return Kind.Style; }
+    if (matches(b, i, j, "title")) { return Kind.Title; }
+    if (matches(b, i, j, "textarea")) { return Kind.Textarea; }
+    if (matches(b, i, j, "hr")) { return Kind.Rule; }
+    if (matches(b, i, j, "br") || matches(b, i, j, "img") ||
+    matches(b, i, j, "meta") || matches(b, i, j, "link") || matches(b, i, j, "area") ||
+    matches(b, i, j, "base") || matches(b, i, j, "col") || matches(b, i, j, "embed") ||
+    matches(b, i, j, "input") || matches(b, i, j, "param") || matches(b, i, j, "source") ||
+    matches(b, i, j, "track") || matches(b, i, j, "wbr")) { return Kind.Void; }
+    if (matches(b, i, j, "div") || matches(b, i, j, "address") || matches(b, i, j, "article") ||
+    matches(b, i, j, "aside") || matches(b, i, j, "blockquote") || matches(b, i, j, "details") ||
+    matches(b, i, j, "dl") || matches(b, i, j, "fieldset") || matches(b, i, j, "figure") ||
+    matches(b, i, j, "figcaption") || matches(b, i, j, "footer") || matches(b, i, j, "form") ||
+    matches(b, i, j, "header") || matches(b, i, j, "hgroup") || matches(b, i, j, "main") ||
+    matches(b, i, j, "nav") || matches(b, i, j, "pre") || matches(b, i, j, "section") ||
+    (j == i + 2 && lower(b[i]) == 104 && b[i + 1] >= 49 && b[i + 1] <= 54)) { return Kind.Block; }
+    return Kind.Element;
+}
+
+// The scanner either finds the first matching attribute or reaches '>'.
+// The parser uses an empty query to skip attributes without copying them.
+struct Span {
+    start: i64;
+    end: i64;
+}
+
+function scan(b: Vec<u8>, offset: i64, key: str): Span {
+    const n = b.len();
+    let i = offset;
+    const keyLength = key.len();
+    while (i < n && b[i] != 62) {
+        if (space(b[i]) || b[i] == 47) { i += 1; continue; }
+        const name = i;
+        i += 1;
+        while (i < n && !delimiter(b[i]) && b[i] != 61) { i += 1; }
+        const found = i - name == keyLength && matches(b, name, i, key);
+        while (i < n && space(b[i])) { i += 1; }
+        let start = i;
+        let end = i;
+        if (i < n && b[i] == 61) {
+            i += 1;
+            while (i < n && space(b[i])) { i += 1; }
+            if (i < n && (b[i] == 34 || b[i] == 39)) {
+                const quote = b[i];
+                i += 1;
+                start = i;
+                while (i < n && b[i] != quote) { i += 1; }
+                end = i;
+                if (i < n) { i += 1; }
+            } else {
+                start = i;
+                while (i < n && !space(b[i]) && b[i] != 62) { i += 1; }
+                end = i;
+            }
+        }
+        if (found) { return Span { start: start, end: end }; }
+    }
+    return Span { start: -1, end: i };
+}
+
+function span(start: i64, end: i64): Span { return Span { start: start, end: end }; }
+
+function add(mut doc: Vec<HtmlNode>, parent: i64, kind: Kind, range: Span, attrs: i64): Result<i64, i64> {
+    const index = doc.len();
+    if (index >= 131072) { return err(-3); }
+    const depth = doc[parent].depth + 1;
+    if (depth > 64 && kind != Kind.Text && kind != Kind.Raw) { return err(-2); }
+    doc.push(HtmlNode { source: "", kind: kind, parent: parent, depth: depth,
+        start: range.start, end: range.end, attrsEnd: attrs, after: index + 1 });
+    return ok(index);
+}
+
+function closeTo(mut doc: Vec<HtmlNode>, top: i64, keep: i64): i64 {
+    let p = top;
+    while (p != keep) {
+        doc[p].after = doc.len();
+        p = doc[p].parent;
+    }
+    return keep;
+}
+
+// Stop at the surrounding list, select or table so nested content stays local.
+function prepare(mut doc: Vec<HtmlNode>, top: i64, kind: Kind): Result<i64, i64> {
+    let p = top;
+    if (kind == Kind.Row || kind == Kind.Cell || kind == Kind.Section) {
+        while (p > 0) {
+            const k = doc[p].kind;
+            if (k == Kind.Table || (k == Kind.Section && kind != Kind.Section) ||
+            (k == Kind.Row && kind == Kind.Cell)) {
+                p = closeTo(doc, top, p);
+                if (k == Kind.Table && kind != Kind.Section) {
+                    p = add(doc, p, Kind.Section, span(0, 0), 0)?;
+                }
+                if (kind == Kind.Cell && k != Kind.Row) {
+                    p = add(doc, p, Kind.Row, span(0, 0), 0)?;
+                }
+                return ok(p);
+            }
+            if (k == kind) { return ok(closeTo(doc, top, doc[p].parent)); }
+            p = doc[p].parent;
+        }
+    }
+    if (kind == Kind.Item || kind == Kind.Option || kind == Kind.Group ||
+    kind == Kind.Paragraph || kind == Kind.Block || kind == Kind.Rule || kind == Kind.Table || kind == Kind.List) {
+        let keep = top;
+        while (p > 0) {
+            const k = doc[p].kind;
+            if (k == Kind.Table || k == Kind.Cell) { break; }
+            if (kind == Kind.Option || kind == Kind.Group) {
+                if (k == Kind.Select) { break; }
+                if (k == Kind.Option) { keep = doc[p].parent; }
+                if (k == Kind.Group) {
+                    if (kind == Kind.Group) { keep = doc[p].parent; }
+                    break;
+                }
+            } else {
+                if (k == Kind.Paragraph) { keep = doc[p].parent; }
+                if (kind != Kind.Item && k == Kind.Paragraph) { break; }
+                if (kind == Kind.Item && k == Kind.List) { break; }
+                if (kind == Kind.Item && k == Kind.Item) { keep = doc[p].parent; break; }
+            }
+            p = doc[p].parent;
+        }
+        return ok(closeTo(doc, top, keep));
+    }
+    return ok(top);
+}
+
+function sameTag(b: Vec<u8>, a: i64, end: i64, node: HtmlNode): bool {
+    if (node.start == node.end) {
+        if (node.kind == Kind.Row) { return matches(b, a, end, "tr"); }
+        return matches(b, a, end, "tbody");
+    }
+    if (end - a != node.end - node.start) { return false; }
+    for (const i of 0..(end - a)) {
+        if (lower(b[a + i]) != lower(b[node.start + i])) { return false; }
+    }
+    return true;
+}
+
+function rawEnd(b: Vec<u8>, offset: i64, node: HtmlNode): i64 {
+    const width = node.end - node.start;
+    let i = offset;
+    while (i + 2 + width < b.len()) {
+        if (b[i] == 60 && b[i + 1] == 47 && delimiter(b[i + 2 + width]) &&
+        sameTag(b, i + 2, i + 2 + width, node)) { return i; }
+        i += 1;
+    }
+    return b.len();
+}
+
+function build(b: Vec<u8>, mut doc: Vec<HtmlNode>): Result<i64, i64> {
+    const n = b.len();
+    let top = 0;
+    let i = 0;
+    if (n >= 3 && b[0] == 239 && b[1] == 187 && b[2] == 191) { i = 3; }
+    let textStart = i;
+    while (i < n) {
+        if (b[i] != 60 || i + 1 == n) { i += 1; continue; }
+        const closing = b[i + 1] == 47;
+        const skip = b[i + 1] == 33 || b[i + 1] == 63;
+        let a = i + 1;
+        if (closing) { a += 1; }
+        if (!skip && (a == n || !letter(b[a]))) { i += 1; continue; }
+        if (i > textStart) { const _ = add(doc, top, Kind.Text, span(textStart, i), 0)?; }
+        if (skip) {
+            if (i + 3 < n && b[i + 1] == 33 && b[i + 2] == 45 && b[i + 3] == 45) {
+                i += 4;
+                while (i + 2 < n && !(b[i] == 45 && b[i + 1] == 45 && b[i + 2] == 62)) { i += 1; }
+                if (i + 2 < n) { i += 3; }
+                else { i = n; }
+            } else {
+                while (i < n && b[i] != 62) { i += 1; }
+                if (i < n) { i += 1; }
+            }
+            textStart = i;
+            continue;
+        }
+        let end = a + 1;
+        while (end < n && !delimiter(b[end])) { end += 1; }
+        const attrs = scan(b, end, "");
+        if (attrs.end == n) { textStart = n; break; }
+        i = attrs.end + 1;
+        if (closing) {
+            let p = top;
+            while (p > 0 && !sameTag(b, a, end, doc[p])) { p = doc[p].parent; }
+            if (p > 0) { top = closeTo(doc, top, doc[p].parent); }
+        } else {
+            const kind = classify(b, a, end);
+            top = prepare(doc, top, kind)?;
+            const index = add(doc, top, kind, span(a, end), attrs.end)?;
+            if (kind != Kind.Void && kind != Kind.Rule) { top = index; }
+            if (kind == Kind.Script || kind == Kind.Style || kind == Kind.Title || kind == Kind.Textarea) {
+                const stop = rawEnd(b, i, doc[top]);
+                let mode = Kind.Text;
+                if (kind == Kind.Script || kind == Kind.Style) { mode = Kind.Raw; }
+                if (stop > i) { const _ = add(doc, top, mode, span(i, stop), 0)?; }
+                i = stop;
+            }
+        }
+        textStart = i;
+    }
+    if (textStart < n) { const _ = add(doc, top, Kind.Text, span(textStart, n), 0)?; }
+    const _ = closeTo(doc, top, 0);
+    doc[0].after = doc.len();
+    return ok(doc.len());
+}
+
+function validUtf8(b: Vec<u8>): bool {
+    let i = 0;
+    while (i < b.len()) {
+        const c = b[i];
+        if (c < 128) { i += 1; continue; }
+        if (c < 194 || c > 244) { return false; }
+        let width = 2;
+        if (c >= 240) { width = 4; }
+        else if (c >= 224) { width = 3; }
+        if (i + width > b.len()) { return false; }
+        const second = b[i + 1];
+        if ((c == 224 && second < 160) || (c == 237 && second >= 160) ||
+        (c == 240 && second < 144) || (c == 244 && second >= 144)) { return false; }
+        for (const j of 1..width) {
+            if (b[i + j] < 128 || b[i + j] > 191) { return false; }
+        }
+        i += width;
+    }
+    return true;
+}
+
+// Scan indexed bytes in helpers. Repeated indexing of the same NUL-terminated
+// string across function calls would recompute its length for every token.
+export function read(page: str, mut doc: Vec<HtmlNode>): Result<i64, i64> {
+    doc.clear();
+    const n = page.len();
+    if (n > 2097152) { return err(-1); }
+    let b = Vec<u8>.new();
+    for (const i of 0..n) { b.push(page[i]); }
+    if (!validUtf8(b)) { return err(-4); }
+    doc.push(HtmlNode { source: page, kind: Kind.Root, parent: -1, depth: 0,
+        start: 0, end: 0, attrsEnd: 0, after: 1 });
+    switch (build(b, doc)) {
+        case ok(count): return ok(count);
+        case err(code): { doc.clear(); return err(code); }
+    }
+}
+
+export function parse(page: str): Vec<HtmlNode> {
+    let doc = Vec<HtmlNode>.new();
+    const _ = read(page, doc);
+    return doc;
+}
+
+export function root(): i64 { return 0; }
+
+function find(doc: Vec<HtmlNode>, parent: i64, previous: i64, name: str, number: i64, direct: bool): i64 {
+    if (parent < 0 || parent >= doc.len() || number < 0 || name == "") { return -1; }
+    if (previous < parent || previous >= doc[parent].after || name.len() > 2097152) { return -1; }
+    const source = doc[0].source;
+    let key = Vec<u8>.new();
+    for (const j of 0..name.len()) { key.push(lower(name[j])); }
+    const row = matches(key, 0, key.len(), "tr");
+    const body = matches(key, 0, key.len(), "tbody");
+    let count = 0;
+    let i = previous + 1;
+    while (i < doc[parent].after) {
+        const node = doc[i];
+        let match = false;
+        if (node.start == node.end) {
+            match = (row && node.kind == Kind.Row) || (body && node.kind == Kind.Section);
+        } else if (node.kind != Kind.Text && node.kind != Kind.Raw && node.end - node.start == key.len()) {
+            match = true;
+            for (const j of 0..key.len()) {
+                if (lower(source[node.start + j]) != key[j]) { match = false; break; }
+            }
+        }
+        if (match) {
+            if (count == number) { return i; }
+            count += 1;
+        }
+        if (direct) { i = node.after; }
+        else { i += 1; }
+    }
+    return -1;
+}
+
+export function first(doc: Vec<HtmlNode>, parent: i64, name: str): i64 {
+    return find(doc, parent, parent, name, 0, false);
+}
+
+export function next(doc: Vec<HtmlNode>, parent: i64, previous: i64, name: str): i64 {
+    return find(doc, parent, previous, name, 0, false);
+}
+
+export function child(doc: Vec<HtmlNode>, parent: i64, name: str, index: i64): i64 {
+    return find(doc, parent, parent, name, index, true);
+}
+
+// Binary search the ASCII-sorted HTML 4 names plus apos and common uppercase
+// aliases. Each record is an eight-byte padded name and a five-digit scalar.
+// Each row holds seven records.
+function named(b: Vec<u8>, start: i64, end: i64): i64 {
+    const rows: str[37] = [
+    "AElig   00198AMP     00038Aacute  00193Acirc   00194Agrave  00192Alpha   00913Aring   00197",
+    "Atilde  00195Auml    00196Beta    00914COPY    00169Ccedil  00199Chi     00935Dagger  08225",
+    "Delta   00916ETH     00208Eacute  00201Ecirc   00202Egrave  00200Epsilon 00917Eta     00919",
+    "Euml    00203GT      00062Gamma   00915Iacute  00205Icirc   00206Igrave  00204Iota    00921",
+    "Iuml    00207Kappa   00922LT      00060Lambda  00923Mu      00924Ntilde  00209Nu      00925",
+    "OElig   00338Oacute  00211Ocirc   00212Ograve  00210Omega   00937Omicron 00927Oslash  00216",
+    "Otilde  00213Ouml    00214Phi     00934Pi      00928Prime   08243Psi     00936QUOT    00034",
+    "REG     00174Rho     00929Scaron  00352Sigma   00931THORN   00222Tau     00932Theta   00920",
+    "Uacute  00218Ucirc   00219Ugrave  00217Upsilon 00933Uuml    00220Xi      00926Yacute  00221",
+    "Yuml    00376Zeta    00918aacute  00225acirc   00226acute   00180aelig   00230agrave  00224",
+    "alefsym 08501alpha   00945amp     00038and     08743ang     08736apos    00039aring   00229",
+    "asymp   08776atilde  00227auml    00228bdquo   08222beta    00946brvbar  00166bull    08226",
+    "cap     08745ccedil  00231cedil   00184cent    00162chi     00967circ    00710clubs   09827",
+    "cong    08773copy    00169crarr   08629cup     08746curren  00164dArr    08659dagger  08224",
+    "darr    08595deg     00176delta   00948diams   09830divide  00247eacute  00233ecirc   00234",
+    "egrave  00232empty   08709emsp    08195ensp    08194epsilon 00949equiv   08801eta     00951",
+    "eth     00240euml    00235euro    08364exist   08707fnof    00402forall  08704frac12  00189",
+    "frac14  00188frac34  00190frasl   08260gamma   00947ge      08805gt      00062hArr    08660",
+    "harr    08596hearts  09829hellip  08230iacute  00237icirc   00238iexcl   00161igrave  00236",
+    "image   08465infin   08734int     08747iota    00953iquest  00191isin    08712iuml    00239",
+    "kappa   00954lArr    08656lambda  00955lang    09001laquo   00171larr    08592lceil   08968",
+    "ldquo   08220le      08804lfloor  08970lowast  08727loz     09674lrm     08206lsaquo  08249",
+    "lsquo   08216lt      00060macr    00175mdash   08212micro   00181middot  00183minus   08722",
+    "mu      00956nabla   08711nbsp    00160ndash   08211ne      08800ni      08715not     00172",
+    "notin   08713nsub    08836ntilde  00241nu      00957oacute  00243ocirc   00244oelig   00339",
+    "ograve  00242oline   08254omega   00969omicron 00959oplus   08853or      08744ordf    00170",
+    "ordm    00186oslash  00248otilde  00245otimes  08855ouml    00246para    00182part    08706",
+    "permil  08240perp    08869phi     00966pi      00960piv     00982plusmn  00177pound   00163",
+    "prime   08242prod    08719prop    08733psi     00968quot    00034rArr    08658radic   08730",
+    "rang    09002raquo   00187rarr    08594rceil   08969rdquo   08221real    08476reg     00174",
+    "rfloor  08971rho     00961rlm     08207rsaquo  08250rsquo   08217sbquo   08218scaron  00353",
+    "sdot    08901sect    00167shy     00173sigma   00963sigmaf  00962sim     08764spades  09824",
+    "sub     08834sube    08838sum     08721sup     08835sup1    00185sup2    00178sup3    00179",
+    "supe    08839szlig   00223tau     00964there4  08756theta   00952thetasym00977thinsp  08201",
+    "thorn   00254tilde   00732times   00215trade   08482uArr    08657uacute  00250uarr    08593",
+    "ucirc   00251ugrave  00249uml     00168upsih   00978upsilon 00965uuml    00252weierp  08472",
+    "xi      00958yacute  00253yen     00165yuml    00255zeta    00950zwj     08205zwnj    08204"
+    ];
+    let lo = 0;
+    let hi = 259;
+    while (lo < hi) {
+        const mid = (lo + hi) / 2;
+        const names = rows[mid / 7];
+        const offset = (mid % 7) * 13;
+        let cmp = 0;
+        for (const j of 0..8) {
+            let byte = 32;
+            if (start + j < end) { byte = b[start + j] as i64; }
+            cmp = byte - (names[offset + j] as i64);
+            if (cmp != 0) { break; }
+        }
+        if (cmp < 0) { hi = mid; }
+        else if (cmp > 0) { lo = mid + 1; }
+        else {
+            let code = 0;
+            for (const j of 8..13) { code = code * 10 + (names[offset + j] as i64) - 48; }
+            return code;
+        }
+    }
+    return -1;
+}
+
+function appendCode(mut out: Vec<u8>, code: i64) {
+    let cp = code;
+    if (cp == 0 || cp > 1114111 || (cp >= 55296 && cp <= 57343)) { cp = 65533; }
+    if (cp < 128) { out.push(cp as u8); return; }
+    // HTML numeric references in the C1 range use the Windows-1252 mapping.
+    if (cp >= 128 && cp <= 159) {
+        const c1: i64[32] = [
+        8364, 129, 8218, 402, 8222, 8230, 8224, 8225,
+        710, 8240, 352, 8249, 338, 141, 381, 143,
+        144, 8216, 8217, 8220, 8221, 8226, 8211, 8212,
+        732, 8482, 353, 8250, 339, 157, 382, 376
+        ];
+        cp = c1[cp - 128];
+    }
+    if (cp >= 65536) {
+        out.push((240 + cp / 262144) as u8);
+        out.push((128 + (cp / 4096) % 64) as u8);
+    } else if (cp >= 2048) { out.push((224 + cp / 4096) as u8); }
+    if (cp >= 2048) { out.push((128 + (cp / 64) % 64) as u8); }
+    else { out.push((192 + cp / 64) as u8); }
+    out.push((128 + cp % 64) as u8);
+}
+
+// On a missing terminator or unknown name, preserve the entire reference.
+function reference(b: Vec<u8>, start: i64, end: i64, mut out: Vec<u8>): i64 {
+    let i = start;
+    let cp = 0;
+    if (b[i] == 35) {
+        i += 1;
+        let base = 10;
+        if (i < end && lower(b[i]) == 120) { base = 16; i += 1; }
+        const digits = i;
+        while (i < end) {
+            const c = lower(b[i]) as i64;
+            let digit = c - 48;
+            if (base == 16 && c >= 97 && c <= 102) { digit = c - 87; }
+            else if (c < 48 || c > 57) { break; }
+            if (cp <= 1114111) { cp = cp * base + digit; }
+            i += 1;
+        }
+        if (i == digits || i == end || b[i] != 59) { return -1; }
+    } else {
+        while (i < end && i - start < 8 && (letter(b[i]) || (b[i] >= 48 && b[i] <= 57))) { i += 1; }
+        if (i == start || i == end || b[i] != 59) { return -1; }
+        cp = named(b, start, i);
+        if (cp < 0) { return -1; }
+    }
+    appendCode(out, cp);
+    return i + 1;
+}
+
+function decode(b: Vec<u8>, start: i64, end: i64, mut out: Vec<u8>) {
+    let i = start;
+    while (i < end) {
+        if (b[i] == 38 && i + 1 < end) {
+            const next = reference(b, i + 1, end, out);
+            if (next >= 0) { i = next; continue; }
+        }
+        out.push(b[i]);
+        i += 1;
+    }
+}
+
+export function readText(doc: Vec<HtmlNode>, index: i64, mut out: Vec<u8>): Result<i64, i64> {
+    out.clear();
+    if (index < 0 || index >= doc.len()) { return err(-1); }
+    const source = doc[0].source;
+    let segment = Vec<u8>.new();
+    for (const i of index..doc[index].after) {
+        const node = doc[i];
+        if (node.kind == Kind.Raw) {
+            for (const j of node.start..node.end) { out.push(source[j]); }
+        } else if (node.kind == Kind.Text) {
+            let start = node.start;
+            while (start < node.end && source[start] != 38) {
+                out.push(source[start]);
+                start += 1;
+            }
+            if (start < node.end) {
+                segment.clear();
+                for (const j of start..node.end) { segment.push(source[j]); }
+                decode(segment, 0, segment.len(), out);
+            }
+        }
+    }
+    return ok(out.len());
+}
+
+export function readAttr(doc: Vec<HtmlNode>, index: i64, name: str, mut out: Vec<u8>): Result<i64, i64> {
+    out.clear();
+    if (index < 0 || index >= doc.len()) { return err(-1); }
+    const node = doc[index];
+    if (name == "" || node.attrsEnd <= node.end) { return err(-2); }
+    const source = doc[0].source;
+    let attrs = Vec<u8>.new();
+    for (const i of node.end..node.attrsEnd) { attrs.push(source[i]); }
+    const value = scan(attrs, 0, name);
+    if (value.start < 0) { return err(-2); }
+    decode(attrs, value.start, value.end, out);
+    return ok(out.len());
+}
+
+function asString(bytes: Vec<u8>): str {
+    let sb = StringBuilder.new();
+    for (const i of 0..bytes.len()) { sb.appendByte(bytes[i]); }
+    return sb.toString();
+}
+
+export function text(doc: Vec<HtmlNode>, index: i64): str {
+    let out = Vec<u8>.new();
+    const _ = readText(doc, index, out);
+    return asString(out);
+}
+
+export function attr(doc: Vec<HtmlNode>, index: i64, name: str): str? {
+    let out = Vec<u8>.new();
+    switch (readAttr(doc, index, name, out)) {
+        case ok(_): return asString(out);
+        case err(_): return null;
+    }
+}

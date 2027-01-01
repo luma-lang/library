@@ -1,0 +1,19 @@
+import * as html from "html";
+
+function main() {
+    const page = "<meta charset=utf-8><meta name=token content='a&amp;b'>" +
+    "<table><tr title='Mon'><td>Time<td><b>09</b>:30</table>";
+    const doc = html.parse(page);
+    if (doc.isEmpty()) { panic("unreadable page"); }
+    const row = html.first(doc, html.root(), "tr");
+    println(html.text(doc, html.child(doc, row, "td", 1)));
+    println(html.attr(doc, row, "title") ?? "");
+    let meta = html.first(doc, html.root(), "meta");
+    while (meta >= 0) {
+        if ((html.attr(doc, meta, "name") ?? "") == "token") {
+            println(html.attr(doc, meta, "content") ?? "");
+            break;
+        }
+        meta = html.next(doc, html.root(), meta, "meta");
+    }
+}

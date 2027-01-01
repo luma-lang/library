@@ -1,0 +1,417 @@
+// Pure-Luma RFC 4180 CSV validator, parser and serializer.
+// Offsets are byte positions. Functions return -1 / false on invalid input.
+
+// Strip a leading UTF-8 BOM (EF BB BF) if present.
+export function stripBom(s: str): str {
+    const n = s.len();
+    if (n >= 3 && (s[0] as i64) == 239 && (s[1] as i64) == 187 && (s[2] as i64) == 191) {
+        return s.slice(3, n);
+    }
+    return s;
+}
+
+// Guard against NUL, non-ASCII or reserved CSV delimiters ('"', '\n', '\r').
+export function validDelim(delim: i64): bool {
+    return delim > 0 && delim <= 127 && delim != 34 && delim != 10 && delim != 13;
+}
+
+// Validate RFC 4180 CSV syntax using a single-byte delimiter (e.g. 44 for ',').
+// Returns 0 on valid input, -1 on invalid delimiter, or the 1-based line number of the first syntax error.
+export function validateLine(input: str, delim: i64): i64 {
+    if (!validDelim(delim)) { return -1; }
+    const s = stripBom(input);
+    const n = s.len();
+    if (n == 0) { return 0; }
+    let i = 0;
+    let line = 1;
+    let quoteStartLine = 1;
+    let inField = false;
+    let inQuotes = false;
+    let afterClose = false;
+    while (i < n) {
+        const c = s[i] as i64;
+        if (inQuotes) {
+            if (c == 34) {
+                if (i + 1 < n && (s[i + 1] as i64) == 34) {
+                    i += 2;
+                    continue;
+                }
+                inQuotes = false;
+                afterClose = true;
+                i += 1;
+                continue;
+            }
+            if (c == 13) {
+                if (i + 1 < n && (s[i + 1] as i64) == 10) {
+                    i += 2;
+                } else {
+                    i += 1;
+                }
+                line += 1;
+                continue;
+            }
+            if (c == 10) {
+                line += 1;
+            }
+            i += 1;
+            continue;
+        }
+        if (afterClose) {
+            if (c == delim) {
+                afterClose = false;
+                inField = false;
+                i += 1;
+                continue;
+            }
+            if (c == 13) {
+                afterClose = false;
+                inField = false;
+                if (i + 1 < n && (s[i + 1] as i64) == 10) {
+                    i += 2;
+                } else {
+                    i += 1;
+                }
+                line += 1;
+                continue;
+            }
+            if (c == 10) {
+                afterClose = false;
+                inField = false;
+                line += 1;
+                i += 1;
+                continue;
+            }
+            return line;
+        }
+        if (c == 34) {
+            if (inField) {
+                return line;
+            }
+            inQuotes = true;
+            inField = true;
+            quoteStartLine = line;
+            i += 1;
+            continue;
+        }
+        if (c == delim) {
+            inField = false;
+            i += 1;
+            continue;
+        }
+        if (c == 13) {
+            inField = false;
+            if (i + 1 < n && (s[i + 1] as i64) == 10) {
+                i += 2;
+            } else {
+                i += 1;
+            }
+            line += 1;
+            continue;
+        }
+        if (c == 10) {
+            inField = false;
+            line += 1;
+            i += 1;
+            continue;
+        }
+        inField = true;
+        i += 1;
+    }
+    if (inQuotes) {
+        return quoteStartLine;
+    }
+    return 0;
+}
+
+export function validate(input: str): bool {
+    return validateLine(input, 44) == 0;
+}
+
+// Count logical CSV rows (trailing newline does not add a phantom row).
+// Returns -1 if input is malformed or delim is invalid.
+export function countRows(input: str, delim: i64): i64 {
+    if (validateLine(input, delim) != 0) { return -1; }
+    const s = stripBom(input);
+    const n = s.len();
+    if (n == 0) { return 0; }
+    let i = 0;
+    let rows = 0;
+    let inQuotes = false;
+    let hasContent = false;
+    while (i < n) {
+        const c = s[i] as i64;
+        if (inQuotes) {
+            if (c == 34) {
+                if (i + 1 < n && (s[i + 1] as i64) == 34) {
+                    i += 2;
+                    continue;
+                }
+                inQuotes = false;
+            }
+            i += 1;
+            continue;
+        }
+        if (c == 34) {
+            inQuotes = true;
+            hasContent = true;
+            i += 1;
+            continue;
+        }
+        if (c == 13) {
+            rows += 1;
+            hasContent = false;
+            if (i + 1 < n && (s[i + 1] as i64) == 10) {
+                i += 2;
+            } else {
+                i += 1;
+            }
+            continue;
+        }
+        if (c == 10) {
+            rows += 1;
+            hasContent = false;
+            i += 1;
+            continue;
+        }
+        hasContent = true;
+        i += 1;
+    }
+    if (hasContent) {
+        rows += 1;
+    }
+    return rows;
+}
+
+// Count the number of fields in a 0-based row.
+// Returns -1 if input is malformed, delim is invalid, or row is out of bounds.
+export function countCols(input: str, targetRow: i64, delim: i64): i64 {
+    if (targetRow < 0 || !validDelim(delim)) { return -1; }
+    if (validateLine(input, delim) != 0) { return -1; }
+    const s = stripBom(input);
+    const n = s.len();
+    if (n == 0) { return -1; }
+    let i = 0;
+    let row = 0;
+    let cols = 1;
+    let inQuotes = false;
+    let hasContent = false;
+    while (i < n) {
+        const c = s[i] as i64;
+        if (inQuotes) {
+            if (c == 34) {
+                if (i + 1 < n && (s[i + 1] as i64) == 34) {
+                    i += 2;
+                    continue;
+                }
+                inQuotes = false;
+            }
+            i += 1;
+            continue;
+        }
+        if (c == 34) {
+            inQuotes = true;
+            hasContent = true;
+            i += 1;
+            continue;
+        }
+        if (c == delim) {
+            if (row == targetRow) { cols += 1; }
+            hasContent = true;
+            i += 1;
+            continue;
+        }
+        if (c == 13 || c == 10) {
+            if (row == targetRow) { return cols; }
+            if (c == 13 && i + 1 < n && (s[i + 1] as i64) == 10) {
+                i += 2;
+            } else {
+                i += 1;
+            }
+            row += 1;
+            cols = 1;
+            hasContent = false;
+            continue;
+        }
+        hasContent = true;
+        i += 1;
+    }
+    if (hasContent && row == targetRow) { return cols; }
+    return -1;
+}
+
+// Find the 0-based column index of a header name in row 0 (BOM-safe, decodes quoted headers).
+// Returns -1 if not found, input is empty/malformed, or delim is invalid.
+export function findHeader(input: str, name: str, delim: i64): i64 {
+    if (!validDelim(delim)) { return -1; }
+    if (validateLine(input, delim) != 0) { return -1; }
+    const s = stripBom(input);
+    const n = s.len();
+    if (n == 0) { return -1; }
+    const nameLen = name.len();
+    let i = 0;
+    let col = 0;
+    let matchIdx = 0;
+    let matched = true;
+    let inQuotes = false;
+    while (i < n) {
+        const c = s[i] as i64;
+        if (inQuotes) {
+            if (c == 34) {
+                if (i + 1 < n && (s[i + 1] as i64) == 34) {
+                    if (matched) {
+                        if (matchIdx < nameLen && (name[matchIdx] as i64) == 34) {
+                            matchIdx += 1;
+                        } else {
+                            matched = false;
+                        }
+                    }
+                    i += 2;
+                    continue;
+                }
+                inQuotes = false;
+                i += 1;
+                continue;
+            }
+            if (matched) {
+                if (matchIdx < nameLen && name[matchIdx] == s[i]) {
+                    matchIdx += 1;
+                } else {
+                    matched = false;
+                }
+            }
+            i += 1;
+            continue;
+        }
+        if (c == 34) {
+            inQuotes = true;
+            i += 1;
+            continue;
+        }
+        if (c == delim) {
+            if (matched && matchIdx == nameLen) { return col; }
+            col += 1;
+            matchIdx = 0;
+            matched = true;
+            i += 1;
+            continue;
+        }
+        if (c == 13 || c == 10) {
+            if (matched && matchIdx == nameLen) { return col; }
+            return -1;
+        }
+        if (matched) {
+            if (matchIdx < nameLen && name[matchIdx] == s[i]) {
+                matchIdx += 1;
+            } else {
+                matched = false;
+            }
+        }
+        i += 1;
+    }
+    if (matched && matchIdx == nameLen) { return col; }
+    return -1;
+}
+
+// Append the decoded value of cell (row, col) into out.
+// Returns true if found (even if the cell is empty ""), false on out-of-bounds or invalid CSV.
+export function appendCell(mut out: Vec<u8>, input: str, targetRow: i64, targetCol: i64, delim: i64): bool {
+    if (targetRow < 0 || targetCol < 0 || !validDelim(delim)) { return false; }
+    if (validateLine(input, delim) != 0) { return false; }
+    const s = stripBom(input);
+    const n = s.len();
+    if (n == 0) { return false; }
+    let i = 0;
+    let row = 0;
+    let col = 0;
+    let inQuotes = false;
+    let hasContent = false;
+    while (i < n) {
+        const c = s[i] as i64;
+        const matched = row == targetRow && col == targetCol;
+        if (inQuotes) {
+            if (c == 34) {
+                if (i + 1 < n && (s[i + 1] as i64) == 34) {
+                    if (matched) { out.push(34); }
+                    i += 2;
+                    continue;
+                }
+                inQuotes = false;
+                i += 1;
+                continue;
+            }
+            if (matched) { out.push(s[i]); }
+            i += 1;
+            continue;
+        }
+        if (c == 34) {
+            inQuotes = true;
+            hasContent = true;
+            i += 1;
+            continue;
+        }
+        if (c == delim) {
+            if (matched) { return true; }
+            hasContent = true;
+            col += 1;
+            i += 1;
+            continue;
+        }
+        if (c == 13 || c == 10) {
+            if (matched) { return true; }
+            if (row == targetRow) { return false; }
+            if (c == 13 && i + 1 < n && (s[i + 1] as i64) == 10) {
+                i += 2;
+            } else {
+                i += 1;
+            }
+            row += 1;
+            col = 0;
+            hasContent = false;
+            continue;
+        }
+        if (matched) { out.push(s[i]); }
+        hasContent = true;
+        i += 1;
+    }
+    return hasContent && row == targetRow && col == targetCol;
+}
+
+// A literal U+FEFF at the start of the first field would be read as a document BOM.
+function needsQuoting(value: str, delim: i64): bool {
+    if (value.startsWith("\xEF\xBB\xBF")) { return true; }
+    const n = value.len();
+    for (const i of 0..n) {
+        const c = value[i] as i64;
+        if (c == delim || c == 34 || c == 10 || c == 13) { return true; }
+    }
+    return false;
+}
+
+export function quoteField(value: str, delim: i64): str {
+    if (!needsQuoting(value, delim)) { return value; }
+    return "\"" + value.replace("\"", "\"\"") + "\"";
+}
+
+export function quote(value: str): str {
+    return quoteField(value, 44);
+}
+
+// Append a minimally quoted CSV field into a Vec<u8> buffer (matches data/json).
+export function appendQuoted(mut out: Vec<u8>, value: str, delim: i64) {
+    const n = value.len();
+    if (!needsQuoting(value, delim)) {
+        for (const i of 0..n) {
+            out.push(value[i]);
+        }
+        return;
+    }
+    out.push(34);
+    for (const i of 0..n) {
+        const b = value[i];
+        if ((b as i64) == 34) {
+            out.push(34);
+        }
+        out.push(b);
+    }
+    out.push(34);
+}
