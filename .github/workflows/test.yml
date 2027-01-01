@@ -89,6 +89,12 @@ jobs:
           luma test data/csv/tests/csv_test.lm
           python3 data/csv/tests/run.py
 
+      - name: Check HTML traversal, text, attributes and reader limits
+        if: matrix.version == '0.10.11'
+        run: |
+          luma fmt --check data/html/src/*.lm data/html/tests/*.lm data/html/examples/*.lm
+          python3 data/html/tests/run.py
+
       - name: Check WebSocket loopback and TLS
         if: matrix.version == '0.10.10' || matrix.version == '0.10.11'
         run: |

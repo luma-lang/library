@@ -1,0 +1,143 @@
+import * as html from "html";
+import * as os from "os";
+
+function tables() {
+    const doc = html.parse("<TABLE><th>Header<td style='color: red' title=\"A > B &amp; C\">One <b>ไทย</b>" +
+    "<table><tr><td>nested</table>!<td>last<tr><td>again</table><p>outside");
+    const table = html.first(doc, html.root(), "table");
+    const body = html.child(doc, table, "TBODY", 0);
+    const row = html.child(doc, body, "Tr", 0);
+    const cell = html.child(doc, row, "td", 0);
+    assert(row == html.first(doc, table, "tr"));
+    assert(html.child(doc, table, "tr", 0) == -1);
+    assert(html.text(doc, html.child(doc, row, "th", 0)) == "Header");
+    assert(html.text(doc, cell) == "One ไทยnested!");
+    const nested = html.next(doc, row, cell, "td");
+    assert(html.text(doc, nested) == "nested");
+    assert(html.next(doc, row, nested, "td") == html.child(doc, row, "td", 1));
+    assert(html.next(doc, row, html.child(doc, row, "td", 1), "td") == -1);
+    assert(html.next(doc, row, -1, "td") == -1);
+    assert(html.next(doc, row, doc.len(), "td") == -1);
+    assert(html.text(doc, html.child(doc, row, "TD", 1)) == "last");
+    assert(html.text(doc, html.child(doc, body, "tr", 1)) == "again");
+    assert(html.first(doc, table, "p") == -1);
+    assert(html.child(doc, row, "td", 2) == -1);
+    assert(html.child(doc, row, "td", -1) == -1);
+    assert(html.first(doc, -1, "p") == -1);
+    assert(html.first(doc, doc.len(), "p") == -1);
+    assert(html.text(doc, -1) == "");
+    assert((html.attr(doc, cell, "TITLE") ?? "") == "A > B & C");
+    assert((html.attr(doc, cell, "style") ?? "") == "color: red");
+    assert(html.attr(doc, body, "style") == null);
+    const sections = html.parse("<table><thead><tr><th>A<tbody><td>B<tfoot><tr><td>C</table>");
+    const t = html.first(sections, 0, "table");
+    assert(html.text(sections, html.child(sections, t, "thead", 0)) == "A");
+    assert(html.text(sections, html.child(sections, t, "tbody", 0)) == "B");
+    assert(html.text(sections, html.child(sections, t, "tfoot", 0)) == "C");
+}
+
+function markup() {
+    const doc = html.parse("<!doctype html><!-- <meta> --><?pi?><META data-x=1 content=x&amp;y/z Name = 'key' " +
+    "hidden empty=\"\" name=ignored><br/><hr><img src='a>b'><p>one<p>two<div>end</div>");
+    const meta = html.child(doc, 0, "meta", 0);
+    assert((html.attr(doc, meta, "name") ?? "") == "key");
+    assert((html.attr(doc, meta, "hidden") ?? "missing") == "");
+    assert((html.attr(doc, meta, "empty") ?? "missing") == "");
+    assert((html.attr(doc, meta, "content") ?? "") == "x&y/z");
+    assert(html.attr(doc, meta, "x") == null);
+    assert(html.text(doc, html.child(doc, 0, "p", 0)) == "one");
+    assert(html.text(doc, html.child(doc, 0, "p", 1)) == "two");
+    assert(html.text(doc, html.child(doc, 0, "div", 0)) == "end");
+    const list = html.parse("<ul><li>one<ul><li>A<li>B</ul><li>two</ul><select><option>a<option>b<optgroup><option>c");
+    const ul = html.first(list, 0, "ul");
+    assert(html.text(list, html.child(list, ul, "li", 0)) == "oneAB");
+    assert(html.text(list, html.child(list, ul, "LI", 1)) == "two");
+    const select = html.first(list, 0, "select");
+    assert(html.text(list, html.child(list, select, "option", 0)) == "a");
+    assert(html.text(list, html.child(list, select, "option", 1)) == "b");
+    assert(html.text(list, html.child(list, select, "optgroup", 0)) == "c");
+    const raw = html.parse("<script>a < b && <bar>&amp;</scripted></SCRIPT ><style><b>&lt;</style>" +
+    "<textarea><b> &lt;</textarea><title>1 &amp; 2</title>");
+    assert(html.first(raw, 0, "bar") == -1);
+    assert(html.first(raw, 0, "b") == -1);
+    assert(html.text(raw, html.first(raw, 0, "script")) == "a < b && <bar>&amp;</scripted>");
+    assert(html.text(raw, html.first(raw, 0, "style")) == "<b>&lt;");
+    assert(html.text(raw, html.first(raw, 0, "textarea")) == "<b> <");
+    assert(html.text(raw, html.first(raw, 0, "title")) == "1 & 2");
+}
+
+function repeat(word: str, n: i64): str {
+    let sb = StringBuilder.new();
+    for (const i of 0..n) { sb.append(word); }
+    return sb.toString();
+}
+
+function expectCount(page: str, expected: i64) {
+    let doc = html.parse("previous");
+    switch (html.read(page, doc)) {
+        case ok(count): assert(count == expected && count == doc.len());
+        case err(code): assert(code == expected && doc.isEmpty());
+    }
+}
+
+function limits() {
+    expectCount("", 1);
+    expectCount(repeat("<i>", 64) + "ok", 66);
+    expectCount(repeat("<i>", 65), -2);
+    expectCount(repeat("<i>", 100000) + repeat("</b>", 100000), -2);
+    expectCount(repeat("<i>", 64) + repeat("</b>", 100000), 65);
+    expectCount(repeat("<br>", 131071), 131072);
+    expectCount(repeat("<br>", 131072), -3);
+    expectCount(repeat("x", 2097152), 2);
+    expectCount(repeat("x", 2097153), -1);
+    const large = html.parse(repeat("&amp;", 210000));
+    let out = Vec<u8>.new();
+    const _ = html.readText(large, 0, out);
+    assert(out.len() == 210000 && out[209999] == 38);
+}
+
+function buffers(): Result<i64, i64> {
+    let doc = html.parse("");
+    let out = Vec<u8>.new();
+    for (const i of 0..500) {
+        const n = html.read("<p title='&#x1f319;'>a&amp;b</p>", doc)?;
+        assert(n == 3);
+        const p = html.first(doc, 0, "p");
+        const a = html.readAttr(doc, p, "title", out)?;
+        assert(a == 4 && out[0] == 240 && out[3] == 153);
+        const t = html.readText(doc, p, out)?;
+        assert(t == 3 && out.len() == 3 && out[1] == 38);
+    }
+    switch (html.readAttr(doc, 1, "missing", out)) {
+        case err(code): assert(code == -2 && out.isEmpty());
+        case ok(_): panic("missing attribute");
+    }
+    out.push(1);
+    switch (html.readText(doc, doc.len(), out)) {
+        case err(code): assert(code == -1 && out.isEmpty());
+        case ok(_): panic("invalid index");
+    }
+    return ok(0);
+}
+
+function main() {
+    if (os.argc() > 1) {
+        let doc = html.parse("");
+        switch (html.read(os.argStr(1), doc)) {
+            case err(code): print(code);
+            case ok(_): {
+                if (os.argStr(2) == "attr") {
+                    print(html.attr(doc, html.first(doc, 0, "p"), "a") ?? "missing");
+                } else { print(html.text(doc, 0)); }
+            }
+        }
+        return;
+    }
+    tables();
+    markup();
+    limits();
+    switch (buffers()) {
+        case err(_): panic("buffer extraction failed");
+        case ok(_): println("html passed");
+    }
+}
