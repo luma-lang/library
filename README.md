@@ -31,7 +31,7 @@ Follow the package links for platform support, native dependencies and examples.
 
 | Package | What it does | Native dependencies |
 | --- | --- | --- |
-| [http](network/http/) | Serves requests on the loopback interface | None |
+| [http](network/http/) | Serves local requests or handles concurrent clients on a chosen Linux IPv4 address | None |
 | [httpclient](network/httpclient/) | Sends GET requests with headers, deadlines and response limits | libsoup 3, GLib and a GIO TLS backend |
 | [websocket](network/websocket/) | Sends and receives text and binary messages asynchronously | libsoup 3 and GLib |
 | [json](data/json/) | Validates JSON, reads typed values and quotes strings | None |

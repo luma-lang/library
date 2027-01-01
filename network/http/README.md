@@ -1,8 +1,8 @@
 # HTTP for Luma
 
-Serve a local tool, a test endpoint or a small API on `127.0.0.1`.
-Use the full Luma compiler 0.10.11 or later. The package has no native
-dependencies.
+Serve a local tool on `127.0.0.1` or [choose a listen address](#listen-on-a-chosen-address)
+for a concurrent Linux API. Use the full Luma compiler 0.10.11 or later.
+The package has no native dependencies.
 
 ## Try it
 
@@ -38,6 +38,67 @@ curl http://127.0.0.1:8080/
 curl -I http://127.0.0.1:8080/health
 curl --data 'สวัสดี 🌙' http://127.0.0.1:8080/echo
 ```
+
+## Listen on a chosen address
+
+On Linux x86-64 and ARM64, version 0.3.0 adds `serveOn(address, port,
+timeoutMs, handler)`. The handler receives the same request and returns
+the same response as with `serve`.
+
+```typescript
+import { serveOn, json, notFound } from "http";
+import * as os from "os";
+
+const code = serveOn("0.0.0.0", 8080, 5000, (req) => {
+    if (req.path == "/health") { return json("{\"ok\":true}\n"); }
+    return notFound();
+});
+os.exit(code);
+```
+
+`0.0.0.0` listens on every IPv4 interface. Choose it only when you intend
+to accept traffic from other machines, for example inside a container
+behind a reverse proxy. Use `127.0.0.1` to keep traffic local. The address
+must be four decimal octets without leading zeros. Hostnames and IPv6
+addresses are unsupported.
+
+- One Linux epoll loop multiplexes reads and writes for up to 64 clients.
+  It calls handlers one at a time. A blocking handler delays every client.
+  The listener pauses at capacity and retries after 100 ms when the system
+  runs out of descriptors.
+- HTTP/1.1 connections stay open by default. HTTP/1.0 clients can request
+  `Connection: keep-alive`. A `close` token takes precedence. The server
+  handles pipelined requests in order, with one reply in progress per
+  client, and closes after the 64th reply or a request error.
+- Each request has one deadline for the headers and body together. The
+  timer starts at accept or after the previous reply. A partial request
+  that times out gets a 408. Idle persistent connections expire quietly.
+  After the handler returns, writing the entire reply gets a fresh
+  `timeoutMs` budget. A stalled write closes the connection.
+- The loop reserves 5 MiB for client buffers. Response bodies over 65,536
+  bytes or extra headers over 8,192 bytes produce a 500 and close.
+- Invalid addresses, ports or timeouts return 2. Listener or event loop
+  setup failures return 1.
+
+### Stop on SIGTERM
+
+`serveOnUntil(address, port, timeoutMs, handler, stop)` adds a
+`() => bool` callback. When it returns true, the server closes its listener
+and idle clients, finishes any requests already being read and pending
+writes under their deadlines, then returns 0. Keep the callback short.
+The loop waits up to 25 ms for events between checks.
+
+The [Luma example](examples/graceful.lm) checks for a closed pipe on its
+standard input. The [Python launcher](examples/graceful.py) closes that
+pipe on SIGTERM or SIGINT. Run these commands from the repository root.
+
+```sh
+luma build network/http/examples/graceful.lm -o /tmp/graceful
+python3 network/http/examples/graceful.py /tmp/graceful 8080
+```
+
+Send SIGTERM to the launcher process, or press Ctrl+C. The HTTP package
+itself installs no signal handlers and has no Python dependency.
 
 ## Write a handler
 
@@ -109,10 +170,9 @@ if (req.method == "OPTIONS" && req.path == "/api") {
 
 ## Request limits
 
-The server accepts one connection at a time and closes it after one response.
-Anyone on the machine can reach it. Use it with trusted local clients.
-There is no TLS, persistent connection or streaming support, and no
-authentication other than what a handler checks.
+All entry points accept plain HTTP. There is no TLS, streaming support
+or authentication other than what a handler checks. Use trusted networks
+and terminate TLS at a reverse proxy when needed.
 
 - HTTP/1.0 and HTTP/1.1 requests need a path beginning with `/` and CRLF
   line endings. HTTP/1.1 requires one nonempty Host field. Headers including
@@ -121,6 +181,9 @@ authentication other than what a handler checks.
   GET, HEAD and OPTIONS accept no body, and the server does not accept
   `OPTIONS *`. Invalid UTF-8, NUL bytes, repeated lengths,
   transfer codings and Expect headers are rejected.
+- `serve` and `serveWithTimeout` always listen on `127.0.0.1`, accept one
+  connection at a time and close it after one reply. Anyone on the machine
+  can reach them. Use these functions with trusted local clients.
 - `serve` gives the client five seconds to send the complete request.
   Import `serveWithTimeout` and call `serveWithTimeout(8080, 1500, (req) => text(req.path))`
   for 1.5 seconds instead. Handler time and blocking writes have no deadline.
@@ -136,10 +199,18 @@ applications through loopback sockets. The tests cover fragmentation, UTF-8,
 size limits, deadlines, startup errors and memory use on Linux. A
 [second program](tests/headers.lm) reads request headers, adds response
 headers and answers OPTIONS. Add `--catalog` to run the same tests with
-the published release.
+the published release. The [Linux program](tests/concurrent.lm) exercises
+address selection, slow readers and writers, connection reuse, pipelining,
+the client limit and recovery from descriptor exhaustion with 0.3.0 or
+later. Run `python3 network/http/tests/graceful.py` on Linux to check
+shutdown while a POST is in progress.
 
 Version 0.1.0 was tested on Linux x86-64, Linux ARM64 under QEMU and
 Windows x86-64 under Wine, and its macOS ARM64 and x86-64 examples were
 cross-compiled on Linux. The 0.2.0 header and OPTIONS tests ran on Linux
 x86-64 and Linux ARM64 under QEMU. The same program cross-compiled for
 Windows x86-64, macOS x86-64 and macOS ARM64.
+
+Version 0.3.0 was tested on Linux x86-64 in debug and release builds.
+A concurrent server also handled pipelined GET and POST requests under
+Linux ARM64 QEMU.

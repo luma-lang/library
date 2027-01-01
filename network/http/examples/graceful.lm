@@ -1,0 +1,16 @@
+// Run through graceful.py. Its end of the pipe closes on SIGTERM.
+import { serveOnUntil, text, json, notFound } from "../src/main";
+import * as net from "net";
+import * as os from "os";
+
+function main() {
+    if (os.argc() != 2) { os.exit(2); }
+    let port = 0;
+    try { port = i64.parse(os.argStr(1))?; } catch (err) { os.exit(2); }
+    const code = serveOnUntil("127.0.0.1", port, 3000, (req) => {
+        if (req.path == "/health") { return json("{\"ok\":true}\n"); }
+        if (req.method == "POST" && req.path == "/echo") { return text(req.body); }
+        return notFound();
+    }, () => net.waitReadable(0, 0) != 0);
+    os.exit(code);
+}

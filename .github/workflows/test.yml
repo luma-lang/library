@@ -74,6 +74,7 @@ jobs:
         run: |
           luma fmt --check network/http/src/*.lm network/http/examples/*.lm network/http/tests/*.lm
           python3 network/http/tests/run.py
+          python3 network/http/tests/graceful.py
 
       - name: Compare JSON strings and values with Python
         if: matrix.version == '0.10.11'
