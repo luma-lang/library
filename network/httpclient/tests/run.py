@@ -3,6 +3,7 @@ from contextlib import contextmanager
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import os
 from pathlib import Path
+from select import select
 import shutil
 import ssl
 import subprocess
@@ -22,7 +23,43 @@ class Handler(BaseHTTPRequestHandler):
     def log_message(self, *args):
         pass
 
+    def do_POST(self):
+        if self.path == "/upload":
+            # Wait without reading the request body.
+            time.sleep(3)
+            self.close_connection = True
+            return
+        data = self.rfile.read(int(self.headers["Content-Length"]))
+        if self.path == "/reuse":
+            self.do_GET()
+            return
+        self.server.posts.append((self.path, self.headers, data))
+        if self.path == "/drop":
+            self.close_connection = True
+            return
+        if self.path in ("/trickle", "/oversize", "/short", "/large", "/stall"):
+            self.do_GET()
+            return
+        status = {"/move": 307, "/challenge": 401, "/wrong": 421, "/empty": 204}.get(self.path, 201)
+        self.send_response(status)
+        if status == 307:
+            self.send_header("Location", "/echo")
+        if status == 401:
+            self.send_header("WWW-Authenticate", 'Basic realm="example"')
+        body = {201: data, 421: b"wrong"}.get(status, b"")
+        self.send_header("Content-Length", str(len(body)))
+        self.send_header("Connection", "close")
+        self.end_headers()
+        self.wfile.write(body)
+
     def do_GET(self):
+        if self.path == "/reuse":
+            ok = all(self.headers.get(name) == "x" * 4096 for name in ("X-A", "X-B", "X-C"))
+            self.send_response(204 if ok else 400)
+            self.send_header("Content-Length", "0")
+            self.send_header("Connection", "close")
+            self.end_headers()
+            return
         if self.path == "/stall":
             time.sleep(3)
             return
@@ -73,10 +110,11 @@ def serve(tls=None):
     with ThreadingHTTPServer(("127.0.0.1", 0), Handler) as server:
         if tls:
             server.socket = tls.wrap_socket(server.socket, server_side=True)
+        server.posts = []
         thread = Thread(target=server.serve_forever, daemon=True)
         thread.start()
         try:
-            yield f"http{'s' if tls else ''}://127.0.0.1:{server.server_port}"
+            yield f"http{'s' if tls else ''}://127.0.0.1:{server.server_port}", server.posts
         finally:
             server.shutdown()
             thread.join()
@@ -86,6 +124,68 @@ def check(binary, url, expected, *options):
     run = subprocess.run([binary, url, *options], env=dict(os.environ, G_DEBUG="fatal-warnings"),
                          text=True, stdout=subprocess.PIPE, check=True, timeout=8)
     assert run.stdout.split() == expected.split(), (url, options, expected, run.stdout)
+
+
+def check_post(binary, plain, secure, posts):
+    mime = "application/octet-stream"
+    form = b"name=Luma+Lang&n=42"
+    for mode, content_type, payload in (("form", "application/x-www-form-urlencoded", form),
+                                        ("empty", "text/plain; charset=utf-8", b""),
+                                        ("binary", mime, PAYLOAD)):
+        posts.clear()
+        check(binary, plain + "/echo", f"201 {len(payload)}", mode, content_type)
+        assert len(posts) == 1
+        path, headers, data = posts[0]
+        assert path == "/echo" and data == payload
+        assert headers.get_all("Content-Type") == [content_type]
+        assert headers.get_all("X-Token") == ["abc"]
+        assert headers.get_all("Content-Length") == [str(len(payload))]
+        assert "Transfer-Encoding" not in headers
+
+    posts.clear()
+    check(binary, plain + "/empty", "204 0", "alias", mime)
+    assert len(posts) == 1 and posts[0][2] == PAYLOAD
+    for path, result in (("/move", "307 0"), ("/challenge", "401 0"), ("/wrong", "421 5"),
+                         ("/drop", "transport"), ("/oversize", "too_large"), ("/large", "too_large"),
+                         ("/short", "truncated")):
+        posts.clear()
+        check(binary, plain + path, result, "binary", mime)
+        assert len(posts) == 1, (path, len(posts))
+        assert posts[0][0] == path and posts[0][2] == PAYLOAD
+
+    posts.clear()
+    for mode in ("invalid", "missing", "duplicate", "framing"):
+        check(binary, plain + "/echo", "invalid", mode, mime)
+    for value in ("", "json", "/json", "text/", "a b/c", "a/b/c", "a/b\r\nX: c", "a/" + "x" * 4095):
+        check(binary, plain + "/echo", "invalid", "binary", value)
+    assert not posts
+    check(binary, secure + "/echo", "certificate", "binary", mime)
+    for path, mode in (("/stall", "deadline"), ("/trickle", "deadline"), ("/upload", "upload")):
+        start = time.monotonic()
+        check(binary, plain + path, "timeout", mode, mime)
+        elapsed = time.monotonic() - start
+        assert 0.20 <= elapsed < 2.0, (path, elapsed)
+
+
+def check_reuse(binary, plain, method):
+    # Sample at the same point after each batch, with the client idle.
+    samples = []
+    with subprocess.Popen([binary, plain + "/reuse", method, "x" * 4096],
+                          stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True) as proc:
+        try:
+            status = Path(f"/proc/{proc.pid}/status")
+            for batch in range(6):
+                assert select([proc.stdout], [], [], 15)[0], "client stalled"
+                assert proc.stdout.readline().strip() == str(batch)
+                samples.append(int(status.read_text().split("VmRSS:")[1].split()[0]))
+                proc.stdin.write("\n")
+                proc.stdin.flush()
+            assert proc.wait(timeout=5) == 0
+        finally:
+            if proc.poll() is None:
+                proc.kill()
+    assert max(samples) - min(samples) < 3072, (method, samples)
+    print(method, "RSS in KiB after each 96 requests", samples)
 
 
 with tempfile.TemporaryDirectory() as tmp:
@@ -100,11 +200,13 @@ edition = "2026"
 [dependencies.native]
 libs = ["soup-3.0", "gio-2.0", "gobject-2.0", "glib-2.0"]
 """)
+    test_post = True
     if "--catalog" in sys.argv:
         import tomllib
 
         catalog = tomllib.loads((PACKAGE.parents[1] / "catalog/httpclient.toml").read_text())
         version = catalog["latest"]
+        test_post = tuple(map(int, version.split("."))) >= (0, 4, 0)
         subprocess.run(["luma", "install", "httpclient"], cwd=root, check=True)
         pins = (root / "luma.lock").read_bytes()
         assert catalog[version]["rev"].encode() in pins
@@ -121,7 +223,7 @@ libs = ["soup-3.0", "gio-2.0", "gobject-2.0", "glib-2.0"]
                     "-keyout", key, "-out", cert], stderr=subprocess.PIPE, check=True)
     tls = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
     tls.load_cert_chain(cert, key)
-    with serve() as plain, serve(tls) as secure:
+    with serve() as (plain, posts), serve(tls) as (secure, _):
         for mode, flags in MODES:
             subprocess.run(["luma", "build", *flags], cwd=root, check=True)
             binary = root / "build" / mode / "fetch"
@@ -168,6 +270,9 @@ libs = ["soup-3.0", "gio-2.0", "gobject-2.0", "glib-2.0"]
                                        (("x-token", "one", "X-Other", "", "X-Token", "two"), ["two"], ""),
                                        (("X-Other", "a\tb", "X-Token", "~!#$%&'*+-.^_`|"), ["~!#$%&'*+-.^_`|"], "a\tb")):
                 check(binary, plain + "/headers", f"200 token={token} other={other} host={host}", *sent)
+            # The longest allowed name and value fill the native scratch buffer.
+            check(binary, plain + "/headers", f"200 token=[] other=None host={host}",
+                  "N" * 64, "v" * 4096)
             # Replacing a field frees its full size, including when the case changes.
             repeated = ("X-Token", "a" * 4096) * 4
             check(binary, plain + "/headers", f"200 token=['last'] other=keep host={host}",
@@ -193,3 +298,17 @@ libs = ["soup-3.0", "gio-2.0", "gobject-2.0", "glib-2.0"]
                 check(binary, plain + "/headers", "invalid", "X-Other", "kept", name, value)
                 check(binary, plain + "/headers", "invalid", name, value, "X-Other", "added later")
             print("PASS", mode, "request headers sent, replaced and refused when invalid")
+
+        if test_post:
+            shutil.copy(PACKAGE / "tests/post.lm", root / "src/main.lm")
+            for mode, flags in MODES:
+                subprocess.run(["luma", "build", *flags], cwd=root, check=True)
+                check_post(root / "build" / mode / "fetch", plain, secure, posts)
+                print("PASS", mode, "POST bytes, headers, single send, limits and deadlines")
+
+            if Path("/proc/self/status").exists():
+                shutil.copy(PACKAGE / "tests/reuse.lm", root / "src/main.lm")
+                for mode, flags in MODES:
+                    subprocess.run(["luma", "build", *flags], cwd=root, check=True)
+                    for method in ("GET", "POST"):
+                        check_reuse(root / "build" / mode / "fetch", plain, method)
