@@ -1,6 +1,6 @@
 """Check a fresh Luma HTTP application through real loopback sockets."""
 import argparse
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from http.client import parse_headers
 from io import BytesIO
 import os
@@ -9,12 +9,14 @@ from select import select
 import shutil
 import socket
 import subprocess
+import sys
 import tempfile
 import time
 
 PACKAGE = Path(__file__).resolve().parents[1]
 HOST = "127.0.0.1"
 HEALTH = b"GET /health HTTP/1.1\r\nHost: localhost\r\n\r\n"
+CLOSE = HEALTH[:-2] + b"Connection: close\r\n\r\n"
 JSON = b'{"ok":true}\n'
 # Methods listed in the Allow header of a 405 response.
 METHODS = {"GET", "HEAD", "OPTIONS", "POST"}
@@ -27,7 +29,7 @@ def port_number():
 
 
 @contextmanager
-def server(exe, port, *args):
+def server(exe, port, *args, persistent=False, address=HOST):
     with subprocess.Popen([exe, *args]) as proc:
         try:
             deadline = time.monotonic() + 5
@@ -35,7 +37,7 @@ def server(exe, port, *args):
                 if proc.poll() is not None:
                     raise RuntimeError(f"server exited with {proc.returncode}")
                 try:
-                    request(port, HEALTH, expected=JSON, mime="application/json")
+                    request(port, CLOSE if persistent else HEALTH, expected=JSON, mime="application/json", address=address)
                     break
                 except ConnectionRefusedError:
                     if time.monotonic() >= deadline:
@@ -48,8 +50,8 @@ def server(exe, port, *args):
             proc.wait(timeout=5)
 
 
-def request(port, *parts, code=200, expected=None, mime=None, pause=0.02, sent=None):
-    with socket.create_connection((HOST, port), timeout=4) as sock:
+def request(port, *parts, code=200, expected=None, mime=None, pause=0.02, sent=None, address=HOST):
+    with socket.create_connection((address, port), timeout=4) as sock:
         for i, part in enumerate(parts):
             if i and select([sock], [], [], pause)[0]:
                 break  # The server has already responded to a partial request.
@@ -265,6 +267,189 @@ def check_memory(port, pid, probe=echo_body):
     print("Server RSS in KiB after each 128 requests", samples)
 
 
+def read_reply(stream, expected=None, code=200, *, close=False, head=False):
+    """Keep one buffered stream across responses so read-ahead isn't lost."""
+    status = stream.readline()
+    assert status.startswith(f"HTTP/1.1 {code} ".encode()), (code, status)
+    fields = parse_headers(stream)
+    assert fields.get_all("Connection") == ["close" if close else "keep-alive"], fields
+    size = int(fields["Content-Length"])
+    if expected is not None:
+        assert size == len(expected), (size, len(expected))
+    if not head:
+        data = stream.read(size)
+        assert len(data) == size, (size, len(data))
+        if expected is not None:
+            assert data == expected, data[:100]
+    if close:
+        assert not stream.read(1)
+    return fields
+
+
+def connect(port, address=HOST):
+    return socket.create_connection((address, port), timeout=4)
+
+
+def exercise_concurrent(port):
+    # Both a slow header and a slow body remain incomplete during a health check.
+    with connect(port) as slow, connect(port) as upload:
+        slow.sendall(HEALTH[:-1])
+        upload.sendall(post(4) + b"a")
+        time.sleep(0.05)
+        request(port, CLOSE, expected=JSON)
+        assert not select([slow, upload], [], [], 0)[0]
+        slow.sendall(b"\n")
+        upload.sendall(b"bcd")
+        with slow.makefile("rb") as stream:
+            read_reply(stream, JSON)
+        with upload.makefile("rb") as stream:
+            read_reply(stream, b"abcd")
+
+    # A fragment, a complete pipelined request and a partial one in the
+    # same read. The next header includes the final bytes of the first read.
+    with connect(port) as sock, sock.makefile("rb") as stream:
+        body = "สวัสดี 🌙".encode()
+        sock.sendall(post(len(body)) + body[:1])
+        time.sleep(0.02)
+        sock.sendall(body[1:] + b"HEAD" + HEALTH[3:] + HEALTH[:-2])
+        read_reply(stream, body)
+        read_reply(stream, JSON, head=True)
+        sock.sendall(b"Connection: keep-alive\r\ncOnNeCtIoN: other, ClOsE\r\n\r\n" + HEALTH)
+        read_reply(stream, JSON, close=True)
+
+    with connect(port) as sock, sock.makefile("rb") as stream:
+        sock.sendall(b"GET /header?value HTTP/1.0\r\nX-V: yes\r\nConnection: keep-alive\r\n\r\n")
+        assert read_reply(stream, b"value")["X-V"] == "yes"
+        sock.sendall(b"GET /health HTTP/1.0\r\n\r\n")
+        read_reply(stream, JSON, close=True)
+
+    with connect(port) as sock, sock.makefile("rb") as stream:
+        sock.sendall(HEALTH * 64)
+        for i in range(64):
+            read_reply(stream, JSON, close=i == 63)
+
+    with connect(port) as sock, sock.makefile("rb") as stream:
+        payload = b"x" * 65536
+        start = post(len(payload))[:-2] + b"X: "
+        sock.sendall(start.ljust(8188, b"a") + b"\r\n\r\n" + payload + CLOSE)
+        read_reply(stream, payload)
+        read_reply(stream, JSON, close=True)
+
+    with connect(port) as sock, sock.makefile("rb") as stream:
+        sock.sendall(HEALTH)
+        read_reply(stream, JSON)
+        assert not stream.read(1)  # quiet idle expiry
+    request(port, HEALTH[:-1], code=408)
+    request(port, post(2)[:-1], b"\na", b"b", pause=0.33, code=408)
+    request(port, b"HEAD /health HTTP/1.1\r\n\r\n", code=400, expected=b"400 Bad Request\n")
+    request(port, post(3) + b"a\x00b" + HEALTH, code=400)
+    request(port, b"GET / HTTP/1.1\r\nX: ".ljust(8192, b"x"), code=431)
+    for path in (b"oversize", b"fields"):
+        request(port, HEALTH.replace(b"health", path), code=500)
+
+    # Resume reading before the write deadline. Every queued suffix has
+    # to arrive exactly once, in front of the next response.
+    with socket.socket() as paused:
+        paused.settimeout(4)
+        paused.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 4096)
+        paused.connect((HOST, port))
+        paused.sendall(HEALTH.replace(b"health", b"large") * 48 + CLOSE)
+        time.sleep(0.1)
+        with paused.makefile("rb") as stream:
+            for _ in range(48):
+                read_reply(stream, b"x" * 65536)
+            read_reply(stream, JSON, close=True)
+
+    # Queue enough large replies to fill a loopback send window. A
+    # stalled receiver must not delay another client's response.
+    with socket.socket() as stalled:
+        stalled.settimeout(4)
+        stalled.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 4096)
+        stalled.connect((HOST, port))
+        stalled.sendall(HEALTH.replace(b"health", b"large") * 64)
+        assert select([stalled], [], [], 1)[0]
+        time.sleep(0.1)
+        start = time.monotonic()
+        request(port, CLOSE, expected=JSON)
+        assert time.monotonic() - start < 0.4
+        time.sleep(0.7)
+        # After its write deadline the server closed without serving the
+        # remaining requests. Drain the bytes already accepted by the OS.
+        with stalled.makefile("rb") as stream:
+            prefix = stream.read()
+        assert 0 < prefix.count(b"HTTP/1.1 200") < 64, len(prefix)
+
+
+def check_capacity(port, pid):
+    fds = Path(f"/proc/{pid}/fd")
+    if not fds.exists():
+        return
+    time.sleep(0.03)
+    baseline = len(list(fds.iterdir()))
+    with ExitStack() as stack:
+        pending = [stack.enter_context(connect(port)) for _ in range(66)]
+        for sock in pending:
+            sock.sendall(b"G")
+        time.sleep(0.05)
+        assert len(list(fds.iterdir())) == baseline + 64
+        pending[0].close()
+        pending[1].close()
+        pending[-1].sendall(CLOSE[1:])
+        with pending[-1].makefile("rb") as stream:
+            read_reply(stream, JSON, close=True)
+    request(port, CLOSE, expected=JSON)
+
+
+def check_fd_limit(exe, port):
+    import resource
+
+    with server(exe, port, HOST, str(port), "2000", persistent=True) as pid:
+        time.sleep(0.05)
+        limit = len(list(Path(f"/proc/{pid}/fd").iterdir())) + 4
+        resource.prlimit(pid, resource.RLIMIT_NOFILE, (limit, limit))
+
+        def cpu_ticks():
+            return sum(map(int, Path(f"/proc/{pid}/stat").read_text().split()[13:15]))
+
+        with ExitStack() as stack:
+            clients = [stack.enter_context(connect(port)) for _ in range(5)]
+            for sock in clients:
+                sock.sendall(b"G")
+            time.sleep(0.05)
+            before = cpu_ticks()
+            time.sleep(0.3)
+            assert cpu_ticks() - before < os.sysconf("SC_CLK_TCK") * 0.15
+            clients[0].close()
+            clients[-1].sendall(CLOSE[1:])
+            with clients[-1].makefile("rb") as stream:
+                read_reply(stream, JSON, close=True)
+
+
+def concurrent_server(exe):
+    port = port_number()
+    for address in ("", "localhost", "127.0.0", "127.0.0.1.", "127.0.0.256", "127.0.0.1x", "01.0.0.1"):
+        assert subprocess.run([exe, address, str(port), "500"], timeout=3).returncode == 2
+    for p, ms in ((0, 1), (65536, 1), (port, 0), (port, 2147483648)):
+        assert subprocess.run([exe, HOST, str(p), str(ms)], timeout=3).returncode == 2
+    with server(exe, port, HOST, str(port), "500", persistent=True) as pid:
+        with socket.socket() as other:
+            other.bind(("127.0.0.2", port))  # the listener did not bind all interfaces
+        exercise_concurrent(port)
+        check_capacity(port, pid)
+        body = b"a" * 8192
+        packet = post(len(body))[:-2] + b"Connection: close\r\n\r\n" + body
+        check_memory(port, pid, lambda p: request(p, packet, expected=body))
+
+    if Path("/proc/self/fd").exists():
+        check_fd_limit(exe, port_number())
+
+    # A separate loopback address must actually be reachable.
+    with server(exe, port, "127.0.0.2", str(port), "500", persistent=True, address="127.0.0.2"):
+        with connect(port, "127.0.0.2") as sock, sock.makefile("rb") as stream:
+            sock.sendall(CLOSE)
+            read_reply(stream, JSON, close=True)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--catalog", action="store_true")
@@ -318,6 +503,13 @@ def main():
             print("PASS", mode, "request headers by name, repeated, trimmed and absent")
             print("PASS", mode, "response headers added, repeated, kept with a status and refused")
             print("PASS", mode, "OPTIONS passed to the handler, without a body, and other methods refused")
+
+        if sys.platform == "linux" and (not args.catalog or tuple(map(int, version.split("."))) >= (0, 3, 0)):
+            shutil.copyfile(PACKAGE / "tests/concurrent.lm", app / "src/main.lm")
+            for mode, flags in (("debug", []), ("release", ["--release"])):
+                luma("build", *flags)
+                concurrent_server(app / "build" / mode / name)
+                print("PASS", mode, "chosen address, concurrent clients, persistence, quotas and deadlines")
 
         # Run the example with the installed package on a port chosen for this test.
         port = port_number()

@@ -83,11 +83,12 @@ function statusLine(code: i64): str {
     return "500 Internal Server Error";
 }
 
-function reply(fd: i64, code: i64, body: str, isJson: bool, head: bool, fields: str) {
+function encodeReply(code: i64, body: str, isJson: bool, head: bool, fields: str, keep: bool): str {
     let out = StringBuilder.new();
     out.append("HTTP/1.1 ");
     out.append(statusLine(code));
-    out.append("\r\nConnection: close\r\n");
+    if (keep) { out.append("\r\nConnection: keep-alive\r\n"); }
+    else { out.append("\r\nConnection: close\r\n"); }
     if (code == 405) { out.append("Allow: GET, HEAD, OPTIONS, POST\r\n"); }
     if (isJson) {
         out.append("Content-Type: application/json\r\n");
@@ -99,7 +100,11 @@ function reply(fd: i64, code: i64, body: str, isJson: bool, head: bool, fields: 
     out.appendInt(body.len());
     out.append("\r\n\r\n");
     if (!head) { out.append(body); }
-    const data = out.toString();
+    return out.toString();
+}
+
+function reply(fd: i64, code: i64, body: str, isJson: bool, head: bool, fields: str) {
+    const data = encodeReply(code, body, isJson, head, fields, false);
     let offset = net.send(fd, data);
     while (offset > 0 && offset < data.len()) {
         const sent = net.send(fd, data.slice(offset, data.len()));
@@ -217,69 +222,88 @@ struct LastRead {
     deadline: i64
 }
 
-// The first body bytes may already be in the last read of the headers.
-function finishRequest(fd: i64, headers: str, chunk: u8[], last: LastRead): Request {
-    const head = headers.startsWith("HEAD ");
+// Shared by both transports. A negative length is an HTTP error.
+struct ParsedHead {
+    method: str,
+    target: str,
+    fields: str,
+    length: i64,
+    http11: bool
+}
+
+function badHead(): ParsedHead {
+    return ParsedHead { method: "", target: "", fields: "", length: -400, http11: false };
+}
+
+function parseHead(headers: str): ParsedHead {
     const end = headers.indexOf("\r\n") ?? 0;
     const line = headers.slice(0, end).split(" ");
-    if (line.len() != 3 || line[0] == "" || line[1] == "") { return reject(fd, 400, head); }
+    if (line.len() != 3 || line[0] == "" || line[1] == "") { return badHead(); }
     if (line[2] != "HTTP/1.1" && line[2] != "HTTP/1.0") {
-        return reject(fd, 400, head);
+        return badHead();
     }
     const method = line[0];
     const target = line[1];
     for (const j of 0..method.len()) {
-        if (!tokenByte(method[j])) { return reject(fd, 400, head); }
+        if (!tokenByte(method[j])) { return badHead(); }
     }
-    if (target[0] != 47) { return reject(fd, 400, head); }
+    if (target[0] != 47) { return badHead(); }
     for (const j of 0..target.len()) {
-        if (target[j] <= 32 || target[j] == 35 || target[j] >= 127) { return reject(fd, 400, head); }
+        if (target[j] <= 32 || target[j] == 35 || target[j] >= 127) { return badHead(); }
     }
     const length = bodyLength(headers, end + 2, method, line[2] == "HTTP/1.1");
-    if (length < 0) { return reject(fd, -length, head); }
+    const fields = headers.slice(end + 2, headers.len() - 2);
+    return ParsedHead { method: method, target: target, fields: fields, length: length, http11: line[2] == "HTTP/1.1" };
+}
+
+function makeRequest(method: str, target: str, fields: str, payload: str): Request {
+    const q = target.indexOf("?") ?? target.len();
+    let query = "";
+    if (q < target.len()) { query = target.slice(q + 1, target.len()); }
+    return Request { method: method, path: target.slice(0, q), query: query, body: payload, headers: fields };
+}
+
+// Maintain the UTF-8 decoder state across reads. Zero means a complete
+// code point, a negative result means an invalid byte.
+function nextByte(state: i64, b: u8): i64 {
+    if (state == 0) {
+        if (b == 0 || (b >= 128 && b < 194) || b > 244) { return -1; }
+        if (b < 128) { return 0; }
+        return b as i64;
+    }
+    if (b < 128 || b > 191) { return -1; }
+    // Exclude overlong encodings, surrogates and values above U+10FFFF.
+    if ((state == 224 && b < 160) || (state == 237 && b > 159)) { return -1; }
+    if ((state == 240 && b < 144) || (state == 244 && b > 143)) { return -1; }
+    // After the first continuation byte only the count remains.
+    if (state >= 240) { return 2; }
+    if (state >= 224 || state == 2) { return 1; }
+    return 0;
+}
+
+// The first body bytes may already be in the last read of the headers.
+function finishRequest(fd: i64, headers: str, chunk: u8[], last: LastRead): Request {
+    const head = headers.startsWith("HEAD ");
+    const parsed = parseHead(headers);
+    if (parsed.length < 0) { return reject(fd, -parsed.length, head); }
     let body = StringBuilder.new();
     let i = last.offset;
     let n = last.count;
-    // Validate the text as it arrives. A UTF-8 sequence may span reads.
-    let pending = 0;
-    let low = 128;
-    let high = 191;
-    while (body.len() < length) {
+    let state = 0;
+    while (body.len() < parsed.length) {
         if (i == n) {
             n = readChunk(fd, chunk, last.deadline);
             if (n == -408) { return reject(fd, 408, head); }
             if (n <= 0) { return reject(fd, 400, head); }
             i = 0;
         }
-        const b = chunk[i];
-        if (pending > 0) {
-            if (b < low || b > high) { return reject(fd, 400, head); }
-            pending -= 1;
-            low = 128;
-            high = 191;
-        } else if (b == 0) {
-            return reject(fd, 400, head);
-        } else if (b >= 128) {
-            if (b < 194 || b > 244) { return reject(fd, 400, head); }
-            if (b >= 240) { pending = 3; }
-            else if (b >= 224) { pending = 2; }
-            else { pending = 1; }
-            // Exclude overlong encodings, surrogates and values above U+10FFFF.
-            if (b == 224) { low = 160; }
-            if (b == 237) { high = 159; }
-            if (b == 240) { low = 144; }
-            if (b == 244) { high = 143; }
-        }
-        body.appendByte(b);
+        state = nextByte(state, chunk[i]);
+        if (state < 0) { return reject(fd, 400, head); }
+        body.appendByte(chunk[i]);
         i += 1;
     }
-    if (pending != 0) { return reject(fd, 400, head); }
-    const payload = body.toString();
-    const q = target.indexOf("?") ?? target.len();
-    let query = "";
-    if (q < target.len()) { query = target.slice(q + 1, target.len()); }
-    const fields = headers.slice(end + 2, headers.len() - 2);
-    return Request { method: method, path: target.slice(0, q), query: query, body: payload, headers: fields };
+    if (state != 0) { return reject(fd, 400, head); }
+    return makeRequest(parsed.method, parsed.target, parsed.fields, body.toString());
 }
 
 function readRequest(fd: i64, timeoutMs: i64): Request {
@@ -341,4 +365,330 @@ export function serveWithTimeout(port: i64, timeoutMs: i64, handler: (Request) =
 
 export function serve(port: i64, handler: (Request) => Response): i64 {
     return serveWithTimeout(port, 5000, handler);
+}
+
+// A listener address must be explicit. The built-in IPv4 parser may
+// otherwise turn malformed input into the wildcard address.
+function validAddress(address: str): bool {
+    if (address.len() < 7 || address.len() > 15) { return false; }
+    const parts = address.split(".");
+    if (parts.len() != 4) { return false; }
+    for (const i of 0..4) {
+        const part = parts[i];
+        if (part == "" || part.len() > 3 || (part.len() > 1 && part[0] == 48)) { return false; }
+        let n = 0;
+        for (const j of 0..part.len()) {
+            if (part[j] < 48 || part[j] > 57) { return false; }
+            n = n * 10 + (part[j] as i64) - 48;
+        }
+        if (n > 255) { return false; }
+    }
+    return true;
+}
+
+// A close token wins across all Connection lines, regardless of order.
+function persistent(fields: str, http11: bool): bool {
+    let keep = http11;
+    const lines = fields.split("\r\n");
+    for (const i of 0..lines.len()) {
+        const line = lines[i];
+        const colon = line.indexOf(":") ?? -1;
+        if (colon != 10 || line.slice(0, colon).toLower() != "connection") { continue; }
+        const tokens = line.slice(colon + 1, line.len()).toLower().split(",");
+        for (const j of 0..tokens.len()) {
+            const token = tokens[j].trim();
+            if (token == "close") { return false; }
+            if (token == "keep-alive") { keep = true; }
+        }
+    }
+    return keep;
+}
+
+// A slot has 76 KiB for a request or its reply and 4 KiB for any bytes
+// of the next request received in the same read. No string outlives
+// one event. File descriptors need not be small or contiguous.
+struct Client {
+    fd: i64,
+    base: i64,
+    deadline: i64,
+    served: i64,
+    used: i64,
+    headerEnd: i64,
+    length: i64,
+    sent: i64, // -1 while reading, otherwise bytes sent from the queued suffix
+    extra: i64,
+    head: bool,
+    keep: bool
+}
+
+function newClient(fd: i64, index: i64, deadline: i64): Client {
+    return Client {
+        fd: fd, base: index * 81920, deadline: deadline, served: 0,
+        used: 0, headerEnd: 0, length: 0, sent: -1, extra: 0, head: false, keep: false
+    };
+}
+
+function bytesText(data: readonly u8[], start: i64, end: i64): str {
+    let text = StringBuilder.new();
+    for (const i of start..end) { text.appendByte(data[i]); }
+    return text.toString();
+}
+
+// Read no more than one chunk per event. Scan only new bytes for the
+// header terminator. A negative result is an HTTP error or -1 for EOF.
+function receive(mut c: Client, data: u8[], buffered: bool): i64 {
+    const base = c.base;
+    const old = c.used;
+    if (buffered) {
+        for (const i of 0..c.extra) { data[base + i] = data[base + 77824 + i]; }
+        c.used = c.extra;
+        c.extra = 0;
+    } else {
+        let chunk: u8[4096] = [0; 4096];
+        const n = net.recvBytes(c.fd, chunk);
+        if (n == -11 || n == -4) { return 0; } // EAGAIN, EINTR
+        if (n < 0 || (n == 0 && old == 0)) { return -1; }
+        if (n == 0) { return -400; }
+        for (const i of 0..n) { data[base + old + i] = chunk[i]; }
+        c.used += n;
+    }
+    if (c.headerEnd == 0) {
+        for (const i of old..c.used) {
+            const pos = base + i;
+            const b = data[pos];
+            if (b == 0 || (i > 0 && data[pos - 1] == 13) != (b == 10)) { return -400; }
+            if (i == 4) {
+                c.head = data[base] == 72 && data[base + 1] == 69 && data[base + 2] == 65
+                && data[base + 3] == 68 && b == 32;
+            }
+            if (i >= 3 && b == 10 && data[pos - 2] == 10) {
+                c.headerEnd = i + 1;
+                break;
+            }
+            if (i == 8191) { return -431; }
+        }
+    }
+    if (c.headerEnd == 0 || c.used < c.length) { return 0; }
+    return 1;
+}
+
+struct EventLoop {
+    ep: i64,
+    timeoutMs: i64,
+    draining: bool
+}
+
+// A completed write may already have the start of another request.
+// Switch back to reads or queue its next reply, once, before yielding.
+function advance(loop: EventLoop, mut c: Client, data: u8[], handler: (Request) => Response): bool {
+    const ep = loop.ep;
+    const timeoutMs = loop.timeoutMs;
+    const draining = loop.draining;
+    const base = c.base;
+    let error = 0;
+    const now = os.nowMs();
+    if (now >= c.deadline || c.deadline > now + timeoutMs) {
+        if (c.sent >= 0 || (c.served > 0 && c.used == 0)) { return false; }
+        error = 408;
+    }
+    if (c.sent < 0 && error == 0) {
+        const result = receive(c, data, false);
+        if (result == -1) { return false; }
+        if (result == 0) { return true; }
+        if (result < 0) { error = -result; }
+    }
+    if (c.sent >= 0) {
+        // Retry a short write once per wakeup. Keep temporary strings
+        // scoped to this attempt even when the socket cannot progress.
+        while (c.sent < c.used) {
+            const part = bytesText(data, base + c.sent, base + c.used);
+            const n = net.send(c.fd, part);
+            if (n == -11 || n == -4) { return true; }
+            if (n <= 0) { return false; }
+            c.sent += n;
+            if (c.sent < c.used) { return true; }
+        }
+        if (!c.keep || draining) { return false; }
+        c.used = 0;
+        c.sent = -1;
+        c.headerEnd = 0;
+        c.length = 0;
+        c.head = false;
+        c.deadline = os.nowMs() + timeoutMs;
+        if (net.epollMod(ep, c.fd, 1) < 0) { return false; }
+        if (c.extra == 0) { return true; }
+        const result = receive(c, data, true);
+        if (result == 0) { return true; }
+        if (result < 0) { error = -result; }
+    }
+    // Give the compiler a per-response scope for request and handler
+    // strings. Only bytes and scalar state survive an event.
+    while (c.sent < 0) {
+        let message = "";
+        c.keep = false;
+        if (error != 0) {
+            message = encodeReply(error, statusLine(error) + "\n", false, c.head, "", false);
+        } else {
+            const parsed = parseHead(bytesText(data, base, base + c.headerEnd));
+            if (parsed.length < 0) {
+                error = -parsed.length;
+                continue;
+            }
+            c.length = c.headerEnd + parsed.length;
+            if (c.used < c.length) { return true; }
+            let state = 0;
+            for (const i of c.headerEnd..c.length) {
+                state = nextByte(state, data[base + i]);
+                if (state < 0) { break; }
+            }
+            if (state != 0) {
+                error = 400;
+                continue;
+            }
+            const body = bytesText(data, base + c.headerEnd, base + c.length);
+            const req = makeRequest(parsed.method, parsed.target, parsed.fields, body);
+            const response = handler(req);
+            c.served += 1;
+            if (response.fields == "\n" || response.fields.len() > 8192 || response.body.len() > 65536) {
+                error = 500;
+                continue;
+            }
+            c.keep = !draining && c.served < 64 && persistent(parsed.fields, parsed.http11);
+            message = encodeReply(response.status, response.body, response.isJson, c.head, response.fields, c.keep);
+        }
+        if (c.keep) {
+            c.extra = c.used - c.length;
+            for (const i of 0..c.extra) { data[base + 77824 + i] = data[base + c.length + i]; }
+        }
+        // Try the complete reply first. Only copy an unsent suffix
+        // into the slot if the kernel applies backpressure.
+        c.deadline = os.nowMs() + timeoutMs;
+        let sent = net.send(c.fd, message);
+        if (sent == -11 || sent == -4) { sent = 0; }
+        if (sent < 0) { return false; }
+        c.used = message.len() - sent;
+        if (c.used == 0 && !c.keep) { return false; }
+        for (const i of 0..c.used) { data[base + i] = message[sent + i]; }
+        c.sent = 0;
+    }
+    return net.epollMod(ep, c.fd, 4) == 0; // EPOLLOUT
+}
+
+function slotFor(clients: Vec<Client>, fd: i64): i64 {
+    for (const i of 0..clients.len()) {
+        if (clients[i].fd == fd) { return i; }
+    }
+    return -1;
+}
+
+// Linux epoll. A stop request closes the listener and idle sockets,
+// then drains work already underway under its existing deadlines.
+export function serveOnUntil(address: str, port: i64, timeoutMs: i64, handler: (Request) => Response, stop: () => bool): i64 {
+    if (!validAddress(address) || port < 1 || port > 65535 || timeoutMs < 1 || timeoutMs > 2147483647) { return 2; }
+    const listener = net.tcpListen(address, port);
+    if (listener < 0) { return 1; }
+    const ep = net.epollCreate();
+    if (ep < 0 || net.setNonBlocking(listener) < 0 || net.epollAdd(ep, listener, 1) < 0) {
+        if (ep >= 0) { net.close(ep); }
+        net.close(listener);
+        return 1;
+    }
+    let data = Vec<u8>.new();
+    const capacity = 64 * 81920;
+    for (const i of 0..capacity) { data.push(0); }
+    let clients = Vec<Client>.new();
+    for (const i of 0..64) { clients.push(newClient(-1, i, 0)); }
+    let events: i64[64] = [0; 64];
+    let active = 0;
+    let retry = 0;
+    let listening = true;
+    let draining = false;
+    let code = 1;
+    println("Listening on http://" + address + ":" + port.toString());
+    while (true) {
+        if (!draining && stop()) {
+            draining = true;
+            net.close(listener);
+        }
+        if (draining && active == 0) {
+            code = 0;
+            break;
+        }
+        const now = os.nowMs();
+        if (!draining && !listening && active < 64 && (now >= retry || retry > now + 100)) {
+            if (net.epollAdd(ep, listener, 1) < 0) { break; }
+            listening = true;
+            retry = 0;
+        }
+        // Bound the stop polling interval, waking sooner for deadlines.
+        let wait = 25;
+        for (const i of 0..64) {
+            if (clients[i].fd < 0) { continue; }
+            const left = clients[i].deadline - now;
+            if (left <= 0 || left > timeoutMs) {
+                wait = 0;
+                break;
+            }
+            if (left < wait) { wait = left; }
+        }
+        const n = net.epollWait(ep, events, wait);
+        if (n == -4) { continue; }
+        if (n < 0) { break; }
+        let accepting = false;
+        // Mark readiness before reusing any descriptor in this batch.
+        let ready: bool[64] = [false; 64];
+        for (const i of 0..n) {
+            const fd = events[i];
+            if (fd == listener) {
+                accepting = true;
+            } else {
+                const index = slotFor(clients, fd);
+                if (index >= 0) { ready[index] = true; }
+            }
+        }
+        const loop = EventLoop { ep: ep, timeoutMs: timeoutMs, draining: draining };
+        for (const i of 0..64) {
+            if (clients[i].fd < 0) { continue; }
+            let c = clients[i];
+            const time = os.nowMs();
+            const idle = draining && c.sent < 0 && c.used == 0;
+            if (!idle && !ready[i] && time < c.deadline && c.deadline <= time + timeoutMs) { continue; }
+            if (idle || !advance(loop, c, data, handler)) {
+                net.close(c.fd);
+                c.fd = -1;
+                active -= 1;
+            }
+            clients[i] = c;
+        }
+        if (draining || !accepting) { continue; }
+        // Bound work per wakeup. Remove the listener from epoll at the
+        // connection cap or on resource exhaustion (e.g. EMFILE).
+        for (const i of 0..16) {
+            if (active == 64) { break; }
+            const fd = net.tcpAccept(listener);
+            if (fd == -11 || fd == -4) { break; }
+            if (fd < 0 || net.setNonBlocking(fd) < 0 || net.epollAdd(ep, fd, 1) < 0) {
+                if (fd >= 0) { net.close(fd); }
+                retry = os.nowMs() + 100;
+                break;
+            }
+            const index = slotFor(clients, -1);
+            clients[index] = newClient(fd, index, os.nowMs() + timeoutMs);
+            active += 1;
+        }
+        if (active == 64 || retry != 0) {
+            if (net.epollDel(ep, listener) < 0) { break; }
+            listening = false;
+        }
+    }
+    for (const i of 0..64) {
+        if (clients[i].fd >= 0) { net.close(clients[i].fd); }
+    }
+    if (!draining) { net.close(listener); }
+    net.close(ep);
+    return code;
+}
+
+export function serveOn(address: str, port: i64, timeoutMs: i64, handler: (Request) => Response): i64 {
+    return serveOnUntil(address, port, timeoutMs, handler, () => false);
 }
