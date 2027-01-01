@@ -1,0 +1,8 @@
+[package]
+name = "csv"
+version = "0.1.0"
+edition = "2026"
+luma_version = "0.10.11"
+
+[lib]
+entry = "src/main.lm"

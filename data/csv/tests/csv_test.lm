@@ -1,0 +1,192 @@
+import { stripBom, validate, validateLine, countRows, countCols, findHeader, quote, quoteField, validDelim, appendQuoted, appendCell } from "../src/main";
+
+function bufEquals(buf: Vec<u8>, expected: str): bool {
+    if (buf.len() != expected.len()) { return false; }
+    for (const i of 0..expected.len()) {
+        if (buf[i] != expected[i]) { return false; }
+    }
+    return true;
+}
+
+function test_valid_delim(): void {
+    assert(validDelim(44));
+    assert(validDelim(9));
+    assert(validDelim(59));
+    assert(!validDelim(34));
+    assert(!validDelim(10));
+    assert(!validDelim(13));
+    assert(!validDelim(128));
+    assert(!validDelim(-1));
+    assert(validateLine("a,b", 34) == -1);
+    assert(validateLine("a,b", 10) == -1);
+    assert(validateLine("a,b", 13) == -1);
+    assert(validateLine("a,b", 128) == -1);
+    assert(countRows("a,b", 34) == -1);
+}
+
+function test_append_quoted(): void {
+    let out = Vec<u8>.new();
+    appendQuoted(out, "a,b\"c", 44);
+    assert(bufEquals(out, "\"a,b\"\"c\""));
+    let plain = Vec<u8>.new();
+    appendQuoted(plain, "plain", 44);
+    assert(bufEquals(plain, "plain"));
+}
+
+function test_cell_empty_and_bounds(): void {
+    let out = Vec<u8>.new();
+    assert(appendCell(out, "a,,c", 0, 1, 44));
+    assert(bufEquals(out, ""));
+    let out2 = Vec<u8>.new();
+    assert(appendCell(out2, "a,\"\",c", 0, 1, 44));
+    assert(bufEquals(out2, ""));
+    let out3 = Vec<u8>.new();
+    assert(appendCell(out3, "a,b,", 0, 2, 44));
+    assert(bufEquals(out3, ""));
+    assert(countCols("a,b,", 0, 44) == 3);
+    assert(!appendCell(out3, "a,b,", 0, 3, 44));
+    assert(countCols(",", 0, 44) == 2);
+    assert(!appendCell(out3, "", 0, 0, 44));
+    assert(!appendCell(out3, "a,b", -1, 0, 44));
+    assert(!appendCell(out3, "a,b", 0, -1, 44));
+    assert(!appendCell(out3, "a,b\n1,2\n", 2, 0, 44));
+}
+
+function test_count_cols_trailing_and_blank_lines(): void {
+    // Regression: trailing newline must not create a phantom row in countCols
+    assert(countCols("a,b\n1,2\n", 0, 44) == 2);
+    assert(countCols("a,b\n1,2\n", 1, 44) == 2);
+    assert(countCols("a,b\n1,2\n", 2, 44) == -1);
+    assert(countCols("a,b\r\n1,2\r\n", 2, 44) == -1);
+
+    // Internal blank line is a valid 1-column empty row
+    assert(countRows("a,b\n\nc,d", 44) == 3);
+    assert(countCols("a,b\n\nc,d", 0, 44) == 2);
+    assert(countCols("a,b\n\nc,d", 1, 44) == 1);
+    assert(countCols("a,b\n\nc,d", 2, 44) == 2);
+    assert(countCols("a,b\n\nc,d", 3, 44) == -1);
+
+    let blank = Vec<u8>.new();
+    assert(appendCell(blank, "a,b\n\nc,d", 1, 0, 44));
+    assert(bufEquals(blank, ""));
+    assert(!appendCell(blank, "a,b\n\nc,d", 1, 1, 44));
+
+    // Single newline is 1 row with 1 empty cell
+    assert(countRows("\n", 44) == 1);
+    assert(countCols("\n", 0, 44) == 1);
+    assert(countCols("\n", 1, 44) == -1);
+
+    // Ragged rows
+    assert(countCols("a,b,c\n1", 0, 44) == 3);
+    assert(countCols("a,b,c\n1", 1, 44) == 1);
+    let ragged = Vec<u8>.new();
+    assert(!appendCell(ragged, "a,b,c\n1", 1, 1, 44));
+}
+
+function test_find_header(): void {
+    const csv = "\xEF\xBB\xBFid,\"full,name\",\"say \"\"hi\"\"\",score\n1,Alice,ok,99";
+    assert(findHeader(csv, "id", 44) == 0);
+    assert(findHeader(csv, "full,name", 44) == 1);
+    assert(findHeader(csv, "say \"hi\"", 44) == 2);
+    assert(findHeader(csv, "score", 44) == 3);
+    assert(findHeader(csv, "missing", 44) == -1);
+    assert(findHeader(csv, "Alice", 44) == -1);
+    assert(findHeader(csv, "id2", 44) == -1);
+    assert(findHeader(csv, "i", 44) == -1);
+    assert(findHeader("", "id", 44) == -1);
+    assert(findHeader("a;b;c\n1;2;3", "b", 59) == 1);
+    assert(findHeader("a,b", "a", 34) == -1);
+
+    // Header lookup paired with appendCell
+    const scoreCol = findHeader(csv, "score", 44);
+    let val = Vec<u8>.new();
+    assert(appendCell(val, csv, 1, scoreCol, 44));
+    assert(bufEquals(val, "99"));
+}
+
+function test_cell_escapes_and_multiline(): void {
+    let out = Vec<u8>.new();
+    assert(appendCell(out, "\"say \"\"hi\"\"\"", 0, 0, 44));
+    assert(bufEquals(out, "say \"hi\""));
+    let q4 = Vec<u8>.new();
+    assert(appendCell(q4, "\"\"\"\"", 0, 0, 44));
+    assert(bufEquals(q4, "\""));
+    let ml = Vec<u8>.new();
+    assert(appendCell(ml, "\"a\r\nb\",c\r\nd,e", 0, 0, 44));
+    assert(bufEquals(ml, "a\r\nb"));
+    let row1 = Vec<u8>.new();
+    assert(appendCell(row1, "\"a\r\nb\",c\r\nd,e", 1, 0, 44));
+    assert(bufEquals(row1, "d"));
+}
+
+function test_cell_malformed_and_whitespace(): void {
+    let out = Vec<u8>.new();
+    assert(!appendCell(out, "\"abc", 0, 0, 44));
+    assert(!appendCell(out, "\"unclosed\na,b", 1, 0, 44));
+    assert(!appendCell(out, "a, \"b\"", 0, 1, 44));
+    assert(!appendCell(out, "\"b\" ,c", 0, 0, 44));
+    assert(validate("\"a\""));
+    assert(!validate("\"\"\""));
+    let ws = Vec<u8>.new();
+    assert(appendCell(ws, " a , b ", 0, 0, 44));
+    assert(bufEquals(ws, " a "));
+}
+
+function test_empty_and_bom(): void {
+    assert(validate(""));
+    assert(countRows("", 44) == 0);
+    const bom = "\xEF\xBB\xBFid,name\n1,Alice";
+    assert(stripBom(bom) == "id,name\n1,Alice");
+    assert(validate(bom));
+    assert(countRows(bom, 44) == 2);
+}
+
+function test_line_endings_and_trailing_newline(): void {
+    assert(validate("a,b\n1,2\n"));
+    assert(countRows("a,b\n1,2\n", 44) == 2);
+    assert(countRows("a,b\r\n1,2\r\n", 44) == 2);
+    assert(countRows("a,b\r\n1,2\n3,4", 44) == 3);
+}
+
+function test_quoting_and_multiline(): void {
+    assert(validate("\"a,b\",c"));
+    assert(validate("\"say \"\"hello\"\"\",ok"));
+    assert(validate("\"line1\nline2\",b\n3,4"));
+    assert(countRows("\"line1\nline2\",b\n3,4", 44) == 2);
+    assert(countRows(",,\"\"", 44) == 1);
+}
+
+function test_custom_delimiters(): void {
+    assert(validateLine("a\tb\n1\t2", 9) == 0);
+    assert(countRows("a;b;c\n1;2;3", 59) == 2);
+}
+
+function test_malformed_inputs(): void {
+    assert(!validate("\"abc,def"));
+    assert(validateLine("\"abc,def", 44) == 1);
+    assert(!validate("a,b\nab\"cd,ef"));
+    assert(validateLine("a,b\nab\"cd,ef", 44) == 2);
+    assert(validateLine("a,b\n\"unclosed\nc,d", 44) == 2);
+    assert(!validate("\"abc\"xyz,def"));
+    assert(countRows("\"unclosed", 44) == -1);
+}
+
+function test_quote_minimal(): void {
+    assert(quote("plain") == "plain");
+    assert(quote("a,b") == "\"a,b\"");
+    assert(quote("say \"hi\"") == "\"say \"\"hi\"\"\"");
+    assert(quote("line1\nline2") == "\"line1\nline2\"");
+    assert(quoteField("a;b", 59) == "\"a;b\"");
+    assert(quoteField("a,b", 59) == "a,b");
+}
+
+function test_utf8_multibyte(): void {
+    const thai = "ชื่อ,เมือง\n\"สมชาย, ก\",กรุงเทพ";
+    assert(validate(thai));
+    assert(countRows(thai, 44) == 2);
+    assert(quote("สวัสดี, โลก") == "\"สวัสดี, โลก\"");
+    assert(findHeader(thai, "เมือง", 44) == 1);
+    let cell = Vec<u8>.new();
+    assert(appendCell(cell, thai, 1, 0, 44));
+    assert(bufEquals(cell, "สมชาย, ก"));
+}
