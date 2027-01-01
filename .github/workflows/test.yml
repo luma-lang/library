@@ -130,6 +130,8 @@ jobs:
           fi
           if [ "${{ matrix.version }}" = '0.10.11' ]; then
             python3 data/json/tests/run.py --catalog
+            python3 data/csv/tests/run.py --catalog
+            python3 data/html/tests/run.py --catalog
             python3 network/http/tests/run.py --catalog
             python3 network/httpclient/tests/run.py --catalog
             python3 database/postgresql/tests/run.py --catalog
