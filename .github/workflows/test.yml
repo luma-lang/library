@@ -89,6 +89,13 @@ jobs:
           luma test data/csv/tests/csv_test.lm
           python3 data/csv/tests/run.py
 
+      - name: Compare TOML parsing and quoting with Python
+        if: matrix.version == '0.10.11'
+        run: |
+          luma fmt --check data/toml/src/main.lm data/toml/tests/toml_test.lm data/toml/tests/consumer.lm
+          luma test data/toml/tests/toml_test.lm
+          python3 data/toml/tests/run.py
+
       - name: Check HTML traversal, text, attributes and reader limits
         if: matrix.version == '0.10.11'
         run: |
