@@ -1,0 +1,133 @@
+import * as csv from "csv";
+import * as os from "os";
+
+function bufEquals(buf: Vec<u8>, expected: str): bool {
+    if (buf.len() != expected.len()) { return false; }
+    for (const i of 0..expected.len()) {
+        if (buf[i] != expected[i]) { return false; }
+    }
+    return true;
+}
+
+function check(cond: bool, label: str) {
+    if (!cond) {
+        println("FAIL: " + label);
+        os.exit(1);
+    }
+}
+
+function parseInt(s: str): i64 {
+    switch (i64.parse(s)) {
+        case ok(n): return n;
+        case err(_): return -999999;
+    }
+}
+
+function runSelfTest() {
+    const doc = "\xEF\xBB\xBFid,\"full,name\",note\r\n1,\"สมชาย, ก\",\"line1\r\nline2\"\r\n2,\"say \"\"hi\"\"\",\r\n";
+    check(csv.validate(doc), "validate doc");
+    check(csv.countRows(doc, 44) == 3, "countRows doc");
+    check(csv.countCols(doc, 0, 44) == 3, "countCols row 0");
+    check(csv.countCols(doc, 1, 44) == 3, "countCols row 1");
+    check(csv.countCols(doc, 2, 44) == 3, "countCols row 2");
+    check(csv.countCols(doc, 3, 44) == -1, "countCols oob");
+
+    const nameCol = csv.findHeader(doc, "full,name", 44);
+    const noteCol = csv.findHeader(doc, "note", 44);
+    check(nameCol == 1, "findHeader full,name");
+    check(noteCol == 2, "findHeader note");
+    check(csv.findHeader(doc, "missing", 44) == -1, "findHeader missing");
+
+    let cell = Vec<u8>.new();
+    check(csv.appendCell(cell, doc, 1, nameCol, 44), "appendCell thai");
+    check(bufEquals(cell, "สมชาย, ก"), "appendCell thai value");
+
+    let ml = Vec<u8>.new();
+    check(csv.appendCell(ml, doc, 1, noteCol, 44), "appendCell multiline");
+    check(bufEquals(ml, "line1\r\nline2"), "appendCell multiline value");
+
+    let empty = Vec<u8>.new();
+    check(csv.appendCell(empty, doc, 2, noteCol, 44), "appendCell trailing empty");
+    check(bufEquals(empty, ""), "appendCell trailing empty value");
+
+    let quoted = Vec<u8>.new();
+    csv.appendQuoted(quoted, "a,b\"c", 44);
+    check(bufEquals(quoted, "\"a,b\"\"c\""), "appendQuoted");
+    check(csv.quote("สวัสดี, โลก") == "\"สวัสดี, โลก\"", "quote thai");
+    check(csv.quoteField("a;b", 59) == "\"a;b\"", "quoteField semicolon");
+
+    check(!csv.validate("\"unclosed"), "reject unclosed");
+    check(csv.validateLine("a,b\n\"unclosed\nc,d", 44) == 2, "multiline unclosed line");
+    check(csv.validateLine("a,b", 34) == -1, "reject invalid delim");
+
+    println("csv passed");
+}
+
+function main() {
+    const argc = os.argc();
+    if (argc == 1) {
+        runSelfTest();
+        return;
+    }
+    const input = os.argStr(1);
+    if (argc == 2) {
+        if (csv.validate(input)) {
+            println("true");
+        } else {
+            println("false");
+        }
+        return;
+    }
+    const mode = os.argStr(2);
+    if (mode == "rows" && argc == 3) {
+        println(csv.countRows(input, 44));
+        return;
+    }
+    if (mode == "cols" && argc == 4) {
+        const row = parseInt(os.argStr(3));
+        println(csv.countCols(input, row, 44));
+        return;
+    }
+    if (mode == "header" && argc == 4) {
+        println(csv.findHeader(input, os.argStr(3), 44));
+        return;
+    }
+    if (mode == "quote" && argc == 4) {
+        const expected = os.argStr(3);
+        if (csv.quote(input) != expected) {
+            println("quote-mismatch");
+            return;
+        }
+        let buf = Vec<u8>.new();
+        csv.appendQuoted(buf, input, 44);
+        if (!bufEquals(buf, expected)) {
+            println("append-mismatch");
+            return;
+        }
+        let rt = Vec<u8>.new();
+        if (!csv.appendCell(rt, expected + ",x", 0, 0, 44) || !bufEquals(rt, input)) {
+            println("roundtrip-mismatch");
+            return;
+        }
+        println("ok");
+        return;
+    }
+    if (mode == "cell" && argc == 6) {
+        const row = parseInt(os.argStr(3));
+        const col = parseInt(os.argStr(4));
+        const expected = os.argStr(5);
+        let out = Vec<u8>.new();
+        if (!csv.appendCell(out, input, row, col, 44)) {
+            println("none");
+            return;
+        }
+        if (bufEquals(out, expected)) {
+            println("ok");
+        } else {
+            println("mismatch");
+        }
+        return;
+    }
+    println("bad-args");
+    os.exit(1);
+}

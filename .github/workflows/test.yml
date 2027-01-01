@@ -81,6 +81,13 @@ jobs:
           luma fmt --check data/json/src/main.lm data/json/tests/consumer.lm data/json/tests/buffers.lm
           python3 data/json/tests/run.py
 
+      - name: Compare CSV parsing and quoting with Python
+        if: matrix.version == '0.10.11'
+        run: |
+          luma fmt --check data/csv/src/main.lm data/csv/tests/csv_test.lm data/csv/tests/consumer.lm
+          luma test data/csv/tests/csv_test.lm
+          python3 data/csv/tests/run.py
+
       - name: Check WebSocket loopback and TLS
         if: matrix.version == '0.10.10' || matrix.version == '0.10.11'
         run: |

@@ -35,6 +35,7 @@ Follow the package links for platform support, native dependencies and examples.
 | [httpclient](network/httpclient/) | Sends GET requests with headers, deadlines and response limits | libsoup 3, GLib and a GIO TLS backend |
 | [websocket](network/websocket/) | Sends and receives text and binary messages asynchronously | libsoup 3 and GLib |
 | [json](data/json/) | Validates JSON, reads typed values and quotes strings | None |
+| [csv](data/csv/) | Validates RFC 4180 CSV, reads cells by index or header and quotes fields | None |
 | [sqlite](database/sqlite/) | Reads rows and runs transactions with bound values | SQLite 3 |
 | [postgresql](database/postgresql/) | Runs parameterized queries, transactions and migrations | libpq |
 | [orm](database/orm/) | Maps Luma records to PostgreSQL tables | libpq, plus Python 3.11 or later for code generation |
