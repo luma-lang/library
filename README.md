@@ -2,7 +2,7 @@
 
 [Install Luma](https://luma-lang.org/learn/get-started/) · [Package guide](https://luma-lang.org/learn/libraries/) · [Release catalog](catalog/)
 
-This repository contains networking, JSON and database packages for Luma.
+This repository contains networking, data and database packages for Luma.
 Each package has its own releases, examples and tests.
 
 ## Getting started
@@ -36,6 +36,7 @@ Follow the package links for platform support, native dependencies and examples.
 | [websocket](network/websocket/) | Sends and receives text and binary messages asynchronously | libsoup 3 and GLib |
 | [json](data/json/) | Validates JSON, reads typed values and quotes strings | None |
 | [csv](data/csv/) | Validates RFC 4180 CSV, reads cells by index or header and quotes fields | None |
+| [html](data/html/) | Reads elements, attributes and text from UTF-8 HTML pages | None |
 | [sqlite](database/sqlite/) | Reads rows and runs transactions with bound values | SQLite 3 |
 | [postgresql](database/postgresql/) | Runs parameterized queries, transactions and migrations | libpq |
 | [orm](database/orm/) | Maps Luma records to PostgreSQL tables | libpq, plus Python 3.11 or later for code generation |
