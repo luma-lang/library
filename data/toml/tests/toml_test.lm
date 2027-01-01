@@ -50,6 +50,16 @@ function unwrapErrInt(r: Result<i64, i64>): i64 {
     }
 }
 
+function repeatStr(s: str, count: i64): str {
+    let out = "";
+    let i: i64 = 0;
+    while (i < count) {
+        out = out + s;
+        i = i + 1;
+    }
+    return out;
+}
+
 function test_parse_luma_toml(): void {
     const doc = "[package]\nname = \"toml\"\nversion = \"0.1.0\"\nedition = \"2026\"\n\n[lib]\nentry = \"src/main.lm\"\n";
     assert(toml.valid(doc));
@@ -156,4 +166,42 @@ function test_read_string_quote(): void {
     let qbuf = Vec<u8>.new();
     toml.appendQuoted(qbuf, "a\"b");
     assert(qbuf.len() == 6);
+}
+
+function test_implicit_parent_table_dotted_keys(): void {
+    const doc = "[store.products.stock]\nx = 8\n\n[store]\nproducts.tax = 1\n";
+    assert(toml.valid(doc));
+    const store = unwrapStr(toml.get(doc, "store"));
+    const products = unwrapStr(toml.get(store, "products"));
+    assert(unwrapInt(toml.asInt(unwrapStr(toml.get(products, "tax")))) == 1);
+    const stock = unwrapStr(toml.get(products, "stock"));
+    assert(unwrapInt(toml.asInt(unwrapStr(toml.get(stock, "x")))) == 8);
+
+    // Negative control: explicit [store.products] must reject products.tax under [store].
+    assert(!toml.valid("[store.products]\nx = 8\n\n[store]\nproducts.tax = 1\n"));
+    // Negative control: reopening dotted-defined implicit parent must be rejected.
+    assert(!toml.valid("[store.products.stock]\nx = 8\n\n[store]\nproducts.tax = 1\n\n[store.products]\ny = 2\n"));
+}
+
+function test_depth_boundary_chained_lookup(): void {
+    // 63 arrays inside [pkg] = 64 nested containers total -> accepted & readable through chained get/at.
+    const doc63 = "[pkg]\nitems = " + repeatStr("[", 63) + "1" + repeatStr("]", 63) + "\n";
+    assert(toml.valid(doc63));
+    const pkg63 = unwrapStr(toml.get(doc63, "pkg"));
+    const items63 = unwrapStr(toml.get(pkg63, "items"));
+    assert(unwrapStr(toml.at(items63, 0)) == repeatStr("[", 62) + "1" + repeatStr("]", 62));
+
+    // 64 arrays inside [pkg] = 65 nested containers total -> rejected consistently.
+    const doc64 = "[pkg]\nitems = " + repeatStr("[", 64) + "1" + repeatStr("]", 64) + "\n";
+    assert(!toml.valid(doc64));
+    assert(unwrapErrStr(toml.get(doc64, "pkg")) == -1);
+
+    // Root-level boundary: 64 arrays accepted, 65 rejected.
+    const root64 = "items = " + repeatStr("[", 64) + "1" + repeatStr("]", 64) + "\n";
+    assert(toml.valid(root64));
+    const rItems = unwrapStr(toml.get(root64, "items"));
+    assert(unwrapStr(toml.at(rItems, 0)) == repeatStr("[", 63) + "1" + repeatStr("]", 63));
+    const root65 = "items = " + repeatStr("[", 65) + "1" + repeatStr("]", 65) + "\n";
+    assert(!toml.valid(root65));
+    assert(unwrapErrStr(toml.get(root65, "items")) == -1);
 }

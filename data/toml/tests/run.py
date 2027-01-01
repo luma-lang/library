@@ -156,6 +156,30 @@ def check_binary(binary: Path, tmpdir: Path) -> None:
         parsed = tomllib.loads(f"v = {quoted}\n")
         assert parsed["v"] == sample, f"quote round-trip failed for {sample!r}: got {quoted!r}"
 
+    # 7. Regression: implicit parent table + dotted keys (and explicit negative controls)
+    implicit_doc = "[store.products.stock]\nx = 8\n\n[store]\nproducts.tax = 1\n"
+    assert tomllib.loads(implicit_doc)["store"]["products"]["tax"] == 1
+    assert invoke(binary, tmpdir, "valid", implicit_doc).strip() == "1"
+    st = invoke(binary, tmpdir, "get", implicit_doc, "store")
+    assert st.startswith("OK:")
+    pr = invoke(binary, tmpdir, "get", st[3:], "products")
+    assert pr.startswith("OK:")
+    tx = invoke(binary, tmpdir, "get", pr[3:], "tax")
+    assert tx.startswith("OK:") and invoke(binary, tmpdir, "as_int", tx[3:]) == "OK:1"
+    assert invoke(binary, tmpdir, "valid", "[store.products]\nx = 8\n\n[store]\nproducts.tax = 1\n").strip() == "0"
+    assert invoke(binary, tmpdir, "valid", "[store.products.stock]\nx = 8\n\n[store]\nproducts.tax = 1\n\n[store.products]\ny = 2\n").strip() == "0"
+
+    # 8. Regression: chained lookup at 63/64 depth boundary under [pkg]
+    doc63 = "[pkg]\nitems=" + "[" * 63 + "1" + "]" * 63 + "\n"
+    assert invoke(binary, tmpdir, "valid", doc63).strip() == "1"
+    p63 = invoke(binary, tmpdir, "get", doc63, "pkg")
+    assert p63.startswith("OK:")
+    it63 = invoke(binary, tmpdir, "get", p63[3:], "items")
+    assert it63.startswith("OK:")
+    doc64 = "[pkg]\nitems=" + "[" * 64 + "1" + "]" * 64 + "\n"
+    assert invoke(binary, tmpdir, "valid", doc64).strip() == "0"
+    assert invoke(binary, tmpdir, "get", doc64, "pkg") == "ERR:-1"
+
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)

@@ -1,9 +1,29 @@
 // Pure-Luma TOML v1.0.0 parser, validator and quoter (zero native dependencies).
-// Compatible with Luma 0.10.11+.
+// Compatible with Luma 0.10.11+ (all functions stay within the 6-parameter limit).
+//
+// Internal constants (inlined because imported modules disallow top-level statements):
+//   Error codes: -1 = invalid/overflow/type mismatch, -2 = missing key/index
+//   Max nesting depth: 64
+//   Node kinds: 1 = TABLE, 2 = INLINE_TABLE, 3 = ARRAY, 4 = AOT, 5 = VALUE
+//   Node states: 1 = EXPLICIT, 2 = IMPLICIT, 3 = DOTTED, 4 = SEALED
+
+// Flat arena metadata layout: 12 i64 slots per record.
+// Record 0 is a header (slot 0 = nextScope).
+// Node record: [0]=kind, [1]=state, [2]=scope, [3]=valStart, [4]=valLen, [5]=firstEdge, [6]=lastEdge.
+// Edge record: [0]=6 (tag), [1]=keyStart, [2]=keyLen, [3]=child, [4]=nextEdge.
+function newArenaMeta(): Vec<i64> {
+    let meta = Vec<i64>.new();
+    meta.push(1);
+    let k: i64 = 1;
+    while (k < 12) {
+        meta.push(0);
+        k = k + 1;
+    }
+    return meta;
+}
 
 // ---------------------------------------------------------------------------
-// Low-level Luma primitives (align these 6 helpers with data/json/src/main.lm
-// if method names differ in Luma 0.10.11).
+// Low-level Luma primitives
 // ---------------------------------------------------------------------------
 
 function byteAt(s: str, i: i64): i64 {
@@ -20,8 +40,11 @@ function clearBytes(mut out: Vec<u8>) {
 
 function bytesToStr(v: Vec<u8>): str {
     let sb = StringBuilder.new();
-    for (const k of 0..v.len()) {
-        sb.appendByte(v[k]);
+    const n = v.len();
+    let i: i64 = 0;
+    while (i < n) {
+        sb.appendByte(v[i]);
+        i = i + 1;
     }
     return sb.toString();
 }
@@ -33,10 +56,6 @@ function getI64(v: Vec<i64>, i: i64): i64 {
 function setI64(mut v: Vec<i64>, i: i64, val: i64) {
     v[i] = val;
 }
-
-// ---------------------------------------------------------------------------
-// Constants
-// ---------------------------------------------------------------------------
 
 // ---------------------------------------------------------------------------
 // UTF-8, byte classification & hex helpers
@@ -146,7 +165,6 @@ function isIllegalCtrl(b: i64): bool {
 }
 
 function appendUtf8Cp(mut out: Vec<u8>, cp: i64): bool {
-    // Reject NUL (Luma strings are NUL-terminated), surrogates, and > U+10FFFF.
     if (cp <= 0 || cp > 1114111 || (cp >= 55296 && cp <= 57343)) {
         return false;
     }
@@ -422,7 +440,6 @@ function parseTomlString(src: str, pos: i64, allowMultiline: bool, mut out: Vec<
             }
             return -1;
         }
-        // Single-line basic string
         let i = pos + 1;
         while (i < n) {
             const b = byteAt(src, i);
@@ -496,7 +513,6 @@ function parseTomlString(src: str, pos: i64, allowMultiline: bool, mut out: Vec<
             }
             return -1;
         }
-        // Single-line literal string
         let i = pos + 1;
         while (i < n) {
             const b = byteAt(src, i);
@@ -700,7 +716,6 @@ function isValidDateAt(src: str, pos: i64, end: i64): bool {
     return true;
 }
 
-// Parses HH:MM:SS[.frac], returns end index or -1.
 function parseTimePart(src: str, pos: i64, end: i64): i64 {
     if (pos + 8 > end) {
         return -1;
@@ -730,11 +745,9 @@ function parseTimePart(src: str, pos: i64, end: i64): i64 {
 
 function isValidDateTimeSlice(src: str, start: i64, end: i64): bool {
     const len = end - start;
-    // Local Time
     if (len >= 8 && byteAt(src, start + 2) == 58) {
         return parseTimePart(src, start, end) == end;
     }
-    // Date / DateTime
     if (!isValidDateAt(src, start, end)) {
         return false;
     }
@@ -784,98 +797,83 @@ function isValidNonStringScalar(src: str, start: i64, end: i64): bool {
 }
 
 // ---------------------------------------------------------------------------
-// Arena-based TOML Document Parser
+// Arena-based TOML Document Parser (max 6 parameters per function)
 // ---------------------------------------------------------------------------
 
-function newNode(
-mut nodeKind: Vec<i64>,
-mut nodeState: Vec<i64>,
-mut nodeScope: Vec<i64>,
-mut nodeValStart: Vec<i64>,
-mut nodeValLen: Vec<i64>,
-mut nodeFirst: Vec<i64>,
-mut nodeLast: Vec<i64>,
-kind: i64,
-state: i64,
-scope: i64,
-valStart: i64,
-valLen: i64
-): i64 {
-    const id = nodeKind.len();
-    nodeKind.push(kind);
-    nodeState.push(state);
-    nodeScope.push(scope);
-    nodeValStart.push(valStart);
-    nodeValLen.push(valLen);
-    nodeFirst.push(-1);
-    nodeLast.push(-1);
+function newContainerNode(mut meta: Vec<i64>, kind: i64, state: i64, scope: i64): i64 {
+    const id = meta.len() / 12;
+    meta.push(kind);
+    meta.push(state);
+    meta.push(scope);
+    meta.push(-1);
+    meta.push(0);
+    meta.push(-1);
+    meta.push(-1);
+    let k: i64 = 0;
+    while (k < 5) {
+        meta.push(0);
+        k = k + 1;
+    }
     return id;
 }
 
-function addEdge(
-mut nodeFirst: Vec<i64>,
-mut nodeLast: Vec<i64>,
-mut edgeKeyStart: Vec<i64>,
-mut edgeKeyLen: Vec<i64>,
-mut edgeChild: Vec<i64>,
-mut edgeNext: Vec<i64>,
-parent: i64,
-keyStart: i64,
-keyLen: i64,
-child: i64
-) {
-    const eid = edgeChild.len();
-    edgeKeyStart.push(keyStart);
-    edgeKeyLen.push(keyLen);
-    edgeChild.push(child);
-    edgeNext.push(-1);
-    const last = getI64(nodeLast, parent);
+function newValueNode(mut meta: Vec<i64>, valStart: i64, valLen: i64): i64 {
+    const id = meta.len() / 12;
+    meta.push(5);
+    meta.push(4);
+    meta.push(-1);
+    meta.push(valStart);
+    meta.push(valLen);
+    meta.push(-1);
+    meta.push(-1);
+    let k: i64 = 0;
+    while (k < 5) {
+        meta.push(0);
+        k = k + 1;
+    }
+    return id;
+}
+
+function addEdge(mut meta: Vec<i64>, parent: i64, keyStart: i64, keyLen: i64, child: i64) {
+    const eid = meta.len() / 12;
+    meta.push(6);
+    meta.push(keyStart);
+    meta.push(keyLen);
+    meta.push(child);
+    meta.push(-1);
+    let k: i64 = 0;
+    while (k < 7) {
+        meta.push(0);
+        k = k + 1;
+    }
+    const last = meta[parent * 12 + 6];
     if (last < 0) {
-        setI64(nodeFirst, parent, eid);
-        setI64(nodeLast, parent, eid);
+        meta[parent * 12 + 5] = eid;
+        meta[parent * 12 + 6] = eid;
     } else {
-        setI64(edgeNext, last, eid);
-        setI64(nodeLast, parent, eid);
+        meta[last * 12 + 4] = eid;
+        meta[parent * 12 + 6] = eid;
     }
 }
 
-function findChildByPool(
-nodeFirst: Vec<i64>,
-edgeKeyStart: Vec<i64>,
-edgeKeyLen: Vec<i64>,
-edgeChild: Vec<i64>,
-edgeNext: Vec<i64>,
-pool: Vec<u8>,
-parent: i64,
-keyStart: i64,
-keyLen: i64
-): i64 {
-    let e = getI64(nodeFirst, parent);
+function findChildByPool(meta: Vec<i64>, pool: Vec<u8>, parent: i64, keyStart: i64, keyLen: i64): i64 {
+    let e = meta[parent * 12 + 5];
     while (e >= 0) {
-        if (poolEqSlice(pool, getI64(edgeKeyStart, e), getI64(edgeKeyLen, e), keyStart, keyLen)) {
-            return getI64(edgeChild, e);
+        if (poolEqSlice(pool, meta[e * 12 + 1], meta[e * 12 + 2], keyStart, keyLen)) {
+            return meta[e * 12 + 3];
         }
-        e = getI64(edgeNext, e);
+        e = meta[e * 12 + 4];
     }
     return -1;
 }
 
-function findChildByStr(
-nodeFirst: Vec<i64>,
-edgeKeyStart: Vec<i64>,
-edgeKeyLen: Vec<i64>,
-edgeChild: Vec<i64>,
-edgeNext: Vec<i64>,
-pool: Vec<u8>,
-parent: i64,
-key: str
-): i64 {
-    let e = getI64(nodeFirst, parent);
+function findChildByStr(meta: Vec<i64>, pool: Vec<u8>, parent: i64, key: str): i64 {
+    let e = meta[parent * 12 + 5];
     while (e >= 0) {
-        if (poolEqStr(pool, getI64(edgeKeyStart, e), getI64(edgeKeyLen, e), key)) {
-            return getI64(edgeChild, e);
+        if (poolEqStr(pool, meta[e * 12 + 1], meta[e * 12 + 2], key)) {
+            return meta[e * 12 + 3];
         }
-        e = getI64(edgeNext, e);
+        e = meta[e * 12 + 4];
     }
     return -1;
 }
@@ -889,7 +887,6 @@ function skipWsInline(src: str, pos: i64): i64 {
     return i;
 }
 
-// Skips comment (# ... up to newline/EOF) and validates comment bytes.
 function skipComment(src: str, pos: i64): i64 {
     const n = src.len();
     let i = pos + 1;
@@ -906,7 +903,6 @@ function skipComment(src: str, pos: i64): i64 {
     return i;
 }
 
-// Skips whitespace, newlines, and comments. Returns -1 on bad comment byte.
 function skipWsNlComment(src: str, pos: i64): i64 {
     const n = src.len();
     let i = pos;
@@ -926,7 +922,6 @@ function skipWsNlComment(src: str, pos: i64): i64 {
     return i;
 }
 
-// Expects optional inline ws, optional comment, then newline or EOF.
 function expectLineEnd(src: str, pos: i64): i64 {
     const n = src.len();
     let i = skipWsInline(src, pos);
@@ -948,7 +943,7 @@ function expectLineEnd(src: str, pos: i64): i64 {
     return -1;
 }
 
-function parseSimpleKey(src: str, pos: i64, mut pool: Vec<u8>, mut keyStarts: Vec<i64>, mut keyLens: Vec<i64>): i64 {
+function parseSimpleKey(src: str, pos: i64, mut meta: Vec<i64>, mut pool: Vec<u8>, mut keyStarts: Vec<i64>, mut keyLens: Vec<i64>): i64 {
     const n = src.len();
     if (pos >= n) {
         return -1;
@@ -977,9 +972,9 @@ function parseSimpleKey(src: str, pos: i64, mut pool: Vec<u8>, mut keyStarts: Ve
     return i;
 }
 
-function parseKeyPath(src: str, pos: i64, mut pool: Vec<u8>, mut keyStarts: Vec<i64>, mut keyLens: Vec<i64>): i64 {
+function parseKeyPath(src: str, pos: i64, mut meta: Vec<i64>, mut pool: Vec<u8>, mut keyStarts: Vec<i64>, mut keyLens: Vec<i64>): i64 {
     let i = skipWsInline(src, pos);
-    i = parseSimpleKey(src, i, pool, keyStarts, keyLens);
+    i = parseSimpleKey(src, i, meta, pool, keyStarts, keyLens);
     if (i < 0) {
         return -1;
     }
@@ -988,7 +983,7 @@ function parseKeyPath(src: str, pos: i64, mut pool: Vec<u8>, mut keyStarts: Vec<
         const afterWs = skipWsInline(src, i);
         if (afterWs < n && byteAt(src, afterWs) == 46) {
             const afterDot = skipWsInline(src, afterWs + 1);
-            i = parseSimpleKey(src, afterDot, pool, keyStarts, keyLens);
+            i = parseSimpleKey(src, afterDot, meta, pool, keyStarts, keyLens);
             if (i < 0) {
                 return -1;
             }
@@ -1009,7 +1004,6 @@ function scanNonStringTokenEnd(src: str, pos: i64): i64 {
     while (i < n && !isTokenStop(byteAt(src, i))) {
         i = i + 1;
     }
-    // RFC 3339 date followed by single space and time (e.g. "2024-02-29 12:00:00Z").
     if (i - pos == 10
     && isValidDateAt(src, pos, i)
     && i + 1 < n
@@ -1023,25 +1017,7 @@ function scanNonStringTokenEnd(src: str, pos: i64): i64 {
     return i;
 }
 
-function parseValue(
-src: str,
-pos: i64,
-depth: i64,
-mut nextScope: Vec<i64>,
-mut pool: Vec<u8>,
-mut nodeKind: Vec<i64>,
-mut nodeState: Vec<i64>,
-mut nodeScope: Vec<i64>,
-mut nodeValStart: Vec<i64>,
-mut nodeValLen: Vec<i64>,
-mut nodeFirst: Vec<i64>,
-mut nodeLast: Vec<i64>,
-mut edgeKeyStart: Vec<i64>,
-mut edgeKeyLen: Vec<i64>,
-mut edgeChild: Vec<i64>,
-mut edgeNext: Vec<i64>,
-mut outNode: Vec<i64>
-): i64 {
+function parseValue(src: str, pos: i64, depth: i64, mut meta: Vec<i64>, mut pool: Vec<u8>, mut outNode: Vec<i64>): i64 {
     const n = src.len();
     if (pos >= n) {
         return -1;
@@ -1057,10 +1033,7 @@ mut outNode: Vec<i64>
         }
         const valStart = pool.len();
         appendQuotedPool(pool, decoded, 0, decoded.len());
-        const nid = newNode(
-        nodeKind, nodeState, nodeScope, nodeValStart, nodeValLen, nodeFirst, nodeLast,
-        5, 4, -1, valStart, pool.len() - valStart
-        );
+        const nid = newValueNode(meta, valStart, pool.len() - valStart);
         setI64(outNode, 0, nid);
         return nextPos;
     }
@@ -1070,10 +1043,7 @@ mut outNode: Vec<i64>
         if (depth >= 64) {
             return -1;
         }
-        const arrNode = newNode(
-        nodeKind, nodeState, nodeScope, nodeValStart, nodeValLen, nodeFirst, nodeLast,
-        3, 4, -1, -1, 0
-        );
+        const arrNode = newContainerNode(meta, 3, 4, -1);
         let i = skipWsNlComment(src, pos + 1);
         if (i < 0 || i >= n) {
             return -1;
@@ -1085,15 +1055,11 @@ mut outNode: Vec<i64>
         while (true) {
             let elemOut = Vec<i64>.new();
             elemOut.push(-1);
-            i = parseValue(
-            src, i, depth + 1, nextScope, pool,
-            nodeKind, nodeState, nodeScope, nodeValStart, nodeValLen, nodeFirst, nodeLast,
-            edgeKeyStart, edgeKeyLen, edgeChild, edgeNext, elemOut
-            );
+            i = parseValue(src, i, depth + 1, meta, pool, elemOut);
             if (i < 0) {
                 return -1;
             }
-            addEdge(nodeFirst, nodeLast, edgeKeyStart, edgeKeyLen, edgeChild, edgeNext, arrNode, -1, 0, getI64(elemOut, 0));
+            addEdge(meta, arrNode, -1, 0, getI64(elemOut, 0));
             i = skipWsNlComment(src, i);
             if (i < 0 || i >= n) {
                 return -1;
@@ -1124,12 +1090,9 @@ mut outNode: Vec<i64>
         if (depth >= 64) {
             return -1;
         }
-        const myScope = getI64(nextScope, 0);
-        setI64(nextScope, 0, myScope + 1);
-        const tblNode = newNode(
-        nodeKind, nodeState, nodeScope, nodeValStart, nodeValLen, nodeFirst, nodeLast,
-        2, 4, myScope, -1, 0
-        );
+        const myScope = meta[0];
+        meta[0] = myScope + 1;
+        const tblNode = newContainerNode(meta, 2, 4, myScope);
         let i = skipWsInline(src, pos + 1);
         if (i >= n) {
             return -1;
@@ -1139,11 +1102,7 @@ mut outNode: Vec<i64>
             return i + 1;
         }
         while (true) {
-            i = parseKeyValueInto(
-            src, i, depth + 1, tblNode, myScope, nextScope, pool,
-            nodeKind, nodeState, nodeScope, nodeValStart, nodeValLen, nodeFirst, nodeLast,
-            edgeKeyStart, edgeKeyLen, edgeChild, edgeNext
-            );
+            i = parseKeyValueInto(src, i, depth + 1, tblNode, meta, pool);
             if (i < 0) {
                 return -1;
             }
@@ -1159,7 +1118,6 @@ mut outNode: Vec<i64>
             if (sep == 44) {
                 i = skipWsInline(src, i + 1);
                 if (i >= n || byteAt(src, i) == 125) {
-                    // Trailing comma is forbidden in TOML 1.0.0 inline tables.
                     return -1;
                 }
             } else {
@@ -1180,37 +1138,15 @@ mut outNode: Vec<i64>
         pushByte(pool, byteAt(src, k));
         k = k + 1;
     }
-    const nid = newNode(
-    nodeKind, nodeState, nodeScope, nodeValStart, nodeValLen, nodeFirst, nodeLast,
-    5, 4, -1, valStart, end - pos
-    );
+    const nid = newValueNode(meta, valStart, end - pos);
     setI64(outNode, 0, nid);
     return end;
 }
 
-function parseKeyValueInto(
-src: str,
-pos: i64,
-depth: i64,
-targetTable: i64,
-curScope: i64,
-mut nextScope: Vec<i64>,
-mut pool: Vec<u8>,
-mut nodeKind: Vec<i64>,
-mut nodeState: Vec<i64>,
-mut nodeScope: Vec<i64>,
-mut nodeValStart: Vec<i64>,
-mut nodeValLen: Vec<i64>,
-mut nodeFirst: Vec<i64>,
-mut nodeLast: Vec<i64>,
-mut edgeKeyStart: Vec<i64>,
-mut edgeKeyLen: Vec<i64>,
-mut edgeChild: Vec<i64>,
-mut edgeNext: Vec<i64>
-): i64 {
+function parseKeyValueInto(src: str, pos: i64, depth: i64, targetTable: i64, mut meta: Vec<i64>, mut pool: Vec<u8>): i64 {
     let keyStarts = Vec<i64>.new();
     let keyLens = Vec<i64>.new();
-    let i = parseKeyPath(src, pos, pool, keyStarts, keyLens);
+    let i = parseKeyPath(src, pos, meta, pool, keyStarts, keyLens);
     if (i < 0) {
         return -1;
     }
@@ -1220,79 +1156,63 @@ mut edgeNext: Vec<i64>
     }
     i = skipWsInline(src, i + 1);
 
-    // Traverse/create intermediate dotted-key tables.
+    const curScope = meta[targetTable * 12 + 2];
     let cur = targetTable;
+    let curDepth = depth;
     const segCount = keyStarts.len();
     let s: i64 = 0;
     while (s < segCount - 1) {
+        if (curDepth >= 64) {
+            return -1;
+        }
+        curDepth = curDepth + 1;
         const ks = getI64(keyStarts, s);
         const kl = getI64(keyLens, s);
-        const existing = findChildByPool(nodeFirst, edgeKeyStart, edgeKeyLen, edgeChild, edgeNext, pool, cur, ks, kl);
+        const existing = findChildByPool(meta, pool, cur, ks, kl);
         if (existing < 0) {
-            const sub = newNode(
-            nodeKind, nodeState, nodeScope, nodeValStart, nodeValLen, nodeFirst, nodeLast,
-            1, 3, curScope, -1, 0
-            );
-            addEdge(nodeFirst, nodeLast, edgeKeyStart, edgeKeyLen, edgeChild, edgeNext, cur, ks, kl, sub);
+            const sub = newContainerNode(meta, 1, 3, curScope);
+            addEdge(meta, cur, ks, kl, sub);
             cur = sub;
         } else {
-            if (getI64(nodeKind, existing) != 1
-            || getI64(nodeState, existing) != 3
-            || getI64(nodeScope, existing) != curScope) {
+            const ek = meta[existing * 12 + 0];
+            const es = meta[existing * 12 + 1];
+            if (ek == 1 && es == 2) {
+                // Allow a dotted key to define an implicitly created parent table.
+                meta[existing * 12 + 1] = 3;
+                meta[existing * 12 + 2] = curScope;
+                cur = existing;
+            } else if (ek == 1 && es == 3 && meta[existing * 12 + 2] == curScope) {
+                cur = existing;
+            } else {
                 return -1;
             }
-            cur = existing;
         }
         s = s + 1;
     }
 
     const lastKs = getI64(keyStarts, segCount - 1);
     const lastKl = getI64(keyLens, segCount - 1);
-    if (findChildByPool(nodeFirst, edgeKeyStart, edgeKeyLen, edgeChild, edgeNext, pool, cur, lastKs, lastKl) >= 0) {
+    if (findChildByPool(meta, pool, cur, lastKs, lastKl) >= 0) {
         return -1;
     }
 
     let valOut = Vec<i64>.new();
     valOut.push(-1);
-    i = parseValue(
-    src, i, depth, nextScope, pool,
-    nodeKind, nodeState, nodeScope, nodeValStart, nodeValLen, nodeFirst, nodeLast,
-    edgeKeyStart, edgeKeyLen, edgeChild, edgeNext, valOut
-    );
+    i = parseValue(src, i, curDepth, meta, pool, valOut);
     if (i < 0) {
         return -1;
     }
-    addEdge(nodeFirst, nodeLast, edgeKeyStart, edgeKeyLen, edgeChild, edgeNext, cur, lastKs, lastKl, getI64(valOut, 0));
+    addEdge(meta, cur, lastKs, lastKl, getI64(valOut, 0));
     return i;
 }
 
-// Parses a full root TOML document into arena, returns root node id (0) or -1.
-function parseRootDocument(
-src: str,
-mut pool: Vec<u8>,
-mut nodeKind: Vec<i64>,
-mut nodeState: Vec<i64>,
-mut nodeScope: Vec<i64>,
-mut nodeValStart: Vec<i64>,
-mut nodeValLen: Vec<i64>,
-mut nodeFirst: Vec<i64>,
-mut nodeLast: Vec<i64>,
-mut edgeKeyStart: Vec<i64>,
-mut edgeKeyLen: Vec<i64>,
-mut edgeChild: Vec<i64>,
-mut edgeNext: Vec<i64>
-): i64 {
+function parseRootDocument(src: str, mut meta: Vec<i64>, mut pool: Vec<u8>): i64 {
     if (!validateRawBytes(src)) {
         return -1;
     }
-    let nextScope = Vec<i64>.new();
-    nextScope.push(1);
-    const root = newNode(
-    nodeKind, nodeState, nodeScope, nodeValStart, nodeValLen, nodeFirst, nodeLast,
-    1, 1, 0, -1, 0
-    );
+    const root = newContainerNode(meta, 1, 1, 0);
     let curTable = root;
-    let curScope: i64 = 0;
+    let curTableDepth: i64 = 0;
     const n = src.len();
     let i: i64 = 0;
 
@@ -1314,7 +1234,7 @@ mut edgeNext: Vec<i64>
             }
             let keyStarts = Vec<i64>.new();
             let keyLens = Vec<i64>.new();
-            i = parseKeyPath(src, i, pool, keyStarts, keyLens);
+            i = parseKeyPath(src, i, meta, pool, keyStarts, keyLens);
             if (i < 0) {
                 return -1;
             }
@@ -1335,31 +1255,40 @@ mut edgeNext: Vec<i64>
                 return -1;
             }
 
-            // Resolve path from root.
             let cur = root;
+            let curDepth: i64 = 0;
             const segCount = keyStarts.len();
             let s: i64 = 0;
             while (s < segCount - 1) {
                 const ks = getI64(keyStarts, s);
                 const kl = getI64(keyLens, s);
-                const existing = findChildByPool(nodeFirst, edgeKeyStart, edgeKeyLen, edgeChild, edgeNext, pool, cur, ks, kl);
+                const existing = findChildByPool(meta, pool, cur, ks, kl);
                 if (existing < 0) {
-                    const sub = newNode(
-                    nodeKind, nodeState, nodeScope, nodeValStart, nodeValLen, nodeFirst, nodeLast,
-                    1, 2, -1, -1, 0
-                    );
-                    addEdge(nodeFirst, nodeLast, edgeKeyStart, edgeKeyLen, edgeChild, edgeNext, cur, ks, kl, sub);
+                    curDepth = curDepth + 1;
+                    if (curDepth > 64) {
+                        return -1;
+                    }
+                    const sub = newContainerNode(meta, 1, 2, -1);
+                    addEdge(meta, cur, ks, kl, sub);
                     cur = sub;
                 } else {
-                    const ek = getI64(nodeKind, existing);
+                    const ek = meta[existing * 12 + 0];
                     if (ek == 1) {
+                        curDepth = curDepth + 1;
+                        if (curDepth > 64) {
+                            return -1;
+                        }
                         cur = existing;
                     } else if (ek == 4) {
-                        const lastEdge = getI64(nodeLast, existing);
+                        curDepth = curDepth + 2;
+                        if (curDepth > 64) {
+                            return -1;
+                        }
+                        const lastEdge = meta[existing * 12 + 6];
                         if (lastEdge < 0) {
                             return -1;
                         }
-                        cur = getI64(edgeChild, lastEdge);
+                        cur = meta[lastEdge * 12 + 3];
                     } else {
                         return -1;
                     }
@@ -1369,54 +1298,49 @@ mut edgeNext: Vec<i64>
 
             const lastKs = getI64(keyStarts, segCount - 1);
             const lastKl = getI64(keyLens, segCount - 1);
-            const existing = findChildByPool(nodeFirst, edgeKeyStart, edgeKeyLen, edgeChild, edgeNext, pool, cur, lastKs, lastKl);
-            const newSc = getI64(nextScope, 0);
-            setI64(nextScope, 0, newSc + 1);
+            const existing = findChildByPool(meta, pool, cur, lastKs, lastKl);
+            const newSc = meta[0];
+            meta[0] = newSc + 1;
 
             if (!isAot) {
+                curDepth = curDepth + 1;
+                if (curDepth > 64) {
+                    return -1;
+                }
                 if (existing < 0) {
-                    const sub = newNode(
-                    nodeKind, nodeState, nodeScope, nodeValStart, nodeValLen, nodeFirst, nodeLast,
-                    1, 1, newSc, -1, 0
-                    );
-                    addEdge(nodeFirst, nodeLast, edgeKeyStart, edgeKeyLen, edgeChild, edgeNext, cur, lastKs, lastKl, sub);
+                    const sub = newContainerNode(meta, 1, 1, newSc);
+                    addEdge(meta, cur, lastKs, lastKl, sub);
                     curTable = sub;
-                    curScope = newSc;
-                } else if (getI64(nodeKind, existing) == 1 && getI64(nodeState, existing) == 2) {
-                    setI64(nodeState, existing, 1);
-                    setI64(nodeScope, existing, newSc);
+                    curTableDepth = curDepth;
+                } else if (meta[existing * 12 + 0] == 1 && meta[existing * 12 + 1] == 2) {
+                    meta[existing * 12 + 1] = 1;
+                    meta[existing * 12 + 2] = newSc;
                     curTable = existing;
-                    curScope = newSc;
+                    curTableDepth = curDepth;
                 } else {
                     return -1;
                 }
             } else {
+                curDepth = curDepth + 2;
+                if (curDepth > 64) {
+                    return -1;
+                }
                 let aotNode: i64 = -1;
                 if (existing < 0) {
-                    aotNode = newNode(
-                    nodeKind, nodeState, nodeScope, nodeValStart, nodeValLen, nodeFirst, nodeLast,
-                    4, 1, -1, -1, 0
-                    );
-                    addEdge(nodeFirst, nodeLast, edgeKeyStart, edgeKeyLen, edgeChild, edgeNext, cur, lastKs, lastKl, aotNode);
-                } else if (getI64(nodeKind, existing) == 4) {
+                    aotNode = newContainerNode(meta, 4, 1, -1);
+                    addEdge(meta, cur, lastKs, lastKl, aotNode);
+                } else if (meta[existing * 12 + 0] == 4) {
                     aotNode = existing;
                 } else {
                     return -1;
                 }
-                const elem = newNode(
-                nodeKind, nodeState, nodeScope, nodeValStart, nodeValLen, nodeFirst, nodeLast,
-                1, 1, newSc, -1, 0
-                );
-                addEdge(nodeFirst, nodeLast, edgeKeyStart, edgeKeyLen, edgeChild, edgeNext, aotNode, -1, 0, elem);
+                const elem = newContainerNode(meta, 1, 1, newSc);
+                addEdge(meta, aotNode, -1, 0, elem);
                 curTable = elem;
-                curScope = newSc;
+                curTableDepth = curDepth;
             }
         } else {
-            i = parseKeyValueInto(
-            src, i, 0, curTable, curScope, nextScope, pool,
-            nodeKind, nodeState, nodeScope, nodeValStart, nodeValLen, nodeFirst, nodeLast,
-            edgeKeyStart, edgeKeyLen, edgeChild, edgeNext
-            );
+            i = parseKeyValueInto(src, i, curTableDepth, curTable, meta, pool);
             if (i < 0) {
                 return -1;
             }
@@ -1429,22 +1353,7 @@ mut edgeNext: Vec<i64>
     return root;
 }
 
-// Parses either a root TOML document or a standalone inline table `{ ... }`.
-function parseTableOrDocument(
-src: str,
-mut pool: Vec<u8>,
-mut nodeKind: Vec<i64>,
-mut nodeState: Vec<i64>,
-mut nodeScope: Vec<i64>,
-mut nodeValStart: Vec<i64>,
-mut nodeValLen: Vec<i64>,
-mut nodeFirst: Vec<i64>,
-mut nodeLast: Vec<i64>,
-mut edgeKeyStart: Vec<i64>,
-mut edgeKeyLen: Vec<i64>,
-mut edgeChild: Vec<i64>,
-mut edgeNext: Vec<i64>
-): i64 {
+function parseTableOrDocument(src: str, mut meta: Vec<i64>, mut pool: Vec<u8>): i64 {
     if (!validateRawBytes(src)) {
         return -1;
     }
@@ -1454,15 +1363,9 @@ mut edgeNext: Vec<i64>
         i = i + 1;
     }
     if (i < n && byteAt(src, i) == 123) {
-        let nextScope = Vec<i64>.new();
-        nextScope.push(1);
         let outNode = Vec<i64>.new();
         outNode.push(-1);
-        let endPos = parseValue(
-        src, i, 0, nextScope, pool,
-        nodeKind, nodeState, nodeScope, nodeValStart, nodeValLen, nodeFirst, nodeLast,
-        edgeKeyStart, edgeKeyLen, edgeChild, edgeNext, outNode
-        );
+        let endPos = parseValue(src, i, 0, meta, pool, outNode);
         if (endPos < 0) {
             return -1;
         }
@@ -1474,34 +1377,18 @@ mut edgeNext: Vec<i64>
         }
         return getI64(outNode, 0);
     }
-    return parseRootDocument(
-    src, pool,
-    nodeKind, nodeState, nodeScope, nodeValStart, nodeValLen, nodeFirst, nodeLast,
-    edgeKeyStart, edgeKeyLen, edgeChild, edgeNext
-    );
+    return parseRootDocument(src, meta, pool);
 }
 
 // ---------------------------------------------------------------------------
 // Canonical Serialization (returns valid single-line TOML value tokens)
 // ---------------------------------------------------------------------------
 
-function serializeNode(
-nid: i64,
-pool: Vec<u8>,
-nodeKind: Vec<i64>,
-nodeValStart: Vec<i64>,
-nodeValLen: Vec<i64>,
-nodeFirst: Vec<i64>,
-edgeKeyStart: Vec<i64>,
-edgeKeyLen: Vec<i64>,
-edgeChild: Vec<i64>,
-edgeNext: Vec<i64>,
-mut out: Vec<u8>
-) {
-    const kind = getI64(nodeKind, nid);
+function serializeNode(meta: Vec<i64>, pool: Vec<u8>, nid: i64, mut out: Vec<u8>) {
+    const kind = meta[nid * 12 + 0];
     if (kind == 5) {
-        const start = getI64(nodeValStart, nid);
-        const len = getI64(nodeValLen, nid);
+        const start = meta[nid * 12 + 3];
+        const len = meta[nid * 12 + 4];
         let i: i64 = 0;
         while (i < len) {
             pushByte(out, pool[start + i] as i64);
@@ -1511,7 +1398,7 @@ mut out: Vec<u8>
     }
     if (kind == 1 || kind == 2) {
         pushByte(out, 123);
-        let e = getI64(nodeFirst, nid);
+        let e = meta[nid * 12 + 5];
         let first = true;
         while (e >= 0) {
             if (!first) {
@@ -1521,8 +1408,8 @@ mut out: Vec<u8>
                 pushByte(out, 32);
                 first = false;
             }
-            const ks = getI64(edgeKeyStart, e);
-            const kl = getI64(edgeKeyLen, e);
+            const ks = meta[e * 12 + 1];
+            const kl = meta[e * 12 + 2];
             if (isBareKeyPool(pool, ks, kl)) {
                 let k: i64 = 0;
                 while (k < kl) {
@@ -1535,11 +1422,8 @@ mut out: Vec<u8>
             pushByte(out, 32);
             pushByte(out, 61);
             pushByte(out, 32);
-            serializeNode(
-            getI64(edgeChild, e), pool, nodeKind, nodeValStart, nodeValLen,
-            nodeFirst, edgeKeyStart, edgeKeyLen, edgeChild, edgeNext, out
-            );
-            e = getI64(edgeNext, e);
+            serializeNode(meta, pool, meta[e * 12 + 3], out);
+            e = meta[e * 12 + 4];
         }
         if (!first) {
             pushByte(out, 32);
@@ -1547,9 +1431,8 @@ mut out: Vec<u8>
         pushByte(out, 125);
         return;
     }
-    // 3 or 4
     pushByte(out, 91);
-    let e = getI64(nodeFirst, nid);
+    let e = meta[nid * 12 + 5];
     let first = true;
     while (e >= 0) {
         if (!first) {
@@ -1558,11 +1441,8 @@ mut out: Vec<u8>
         } else {
             first = false;
         }
-        serializeNode(
-        getI64(edgeChild, e), pool, nodeKind, nodeValStart, nodeValLen,
-        nodeFirst, edgeKeyStart, edgeKeyLen, edgeChild, edgeNext, out
-        );
-        e = getI64(edgeNext, e);
+        serializeNode(meta, pool, meta[e * 12 + 3], out);
+        e = meta[e * 12 + 4];
     }
     pushByte(out, 93);
 }
@@ -1572,56 +1452,25 @@ mut out: Vec<u8>
 // ---------------------------------------------------------------------------
 
 export function valid(doc: str): bool {
+    let meta = newArenaMeta();
     let pool = Vec<u8>.new();
-    let nodeKind = Vec<i64>.new();
-    let nodeState = Vec<i64>.new();
-    let nodeScope = Vec<i64>.new();
-    let nodeValStart = Vec<i64>.new();
-    let nodeValLen = Vec<i64>.new();
-    let nodeFirst = Vec<i64>.new();
-    let nodeLast = Vec<i64>.new();
-    let edgeKeyStart = Vec<i64>.new();
-    let edgeKeyLen = Vec<i64>.new();
-    let edgeChild = Vec<i64>.new();
-    let edgeNext = Vec<i64>.new();
-    const root = parseRootDocument(
-    doc, pool,
-    nodeKind, nodeState, nodeScope, nodeValStart, nodeValLen, nodeFirst, nodeLast,
-    edgeKeyStart, edgeKeyLen, edgeChild, edgeNext
-    );
+    const root = parseRootDocument(doc, meta, pool);
     return root >= 0;
 }
 
 export function get(doc: str, key: str): Result<str, i64> {
+    let meta = newArenaMeta();
     let pool = Vec<u8>.new();
-    let nodeKind = Vec<i64>.new();
-    let nodeState = Vec<i64>.new();
-    let nodeScope = Vec<i64>.new();
-    let nodeValStart = Vec<i64>.new();
-    let nodeValLen = Vec<i64>.new();
-    let nodeFirst = Vec<i64>.new();
-    let nodeLast = Vec<i64>.new();
-    let edgeKeyStart = Vec<i64>.new();
-    let edgeKeyLen = Vec<i64>.new();
-    let edgeChild = Vec<i64>.new();
-    let edgeNext = Vec<i64>.new();
-    const root = parseTableOrDocument(
-    doc, pool,
-    nodeKind, nodeState, nodeScope, nodeValStart, nodeValLen, nodeFirst, nodeLast,
-    edgeKeyStart, edgeKeyLen, edgeChild, edgeNext
-    );
+    const root = parseTableOrDocument(doc, meta, pool);
     if (root < 0) {
         return err(-1);
     }
-    const child = findChildByStr(nodeFirst, edgeKeyStart, edgeKeyLen, edgeChild, edgeNext, pool, root, key);
+    const child = findChildByStr(meta, pool, root, key);
     if (child < 0) {
         return err(-2);
     }
     let out = Vec<u8>.new();
-    serializeNode(
-    child, pool, nodeKind, nodeValStart, nodeValLen,
-    nodeFirst, edgeKeyStart, edgeKeyLen, edgeChild, edgeNext, out
-    );
+    serializeNode(meta, pool, child, out);
     return ok(bytesToStr(out));
 }
 
@@ -1637,28 +1486,12 @@ export function at(arr: str, index: i64): Result<str, i64> {
     if (i >= n || byteAt(arr, i) != 91) {
         return err(-1);
     }
+    let meta = newArenaMeta();
     let pool = Vec<u8>.new();
-    let nodeKind = Vec<i64>.new();
-    let nodeState = Vec<i64>.new();
-    let nodeScope = Vec<i64>.new();
-    let nodeValStart = Vec<i64>.new();
-    let nodeValLen = Vec<i64>.new();
-    let nodeFirst = Vec<i64>.new();
-    let nodeLast = Vec<i64>.new();
-    let edgeKeyStart = Vec<i64>.new();
-    let edgeKeyLen = Vec<i64>.new();
-    let edgeChild = Vec<i64>.new();
-    let edgeNext = Vec<i64>.new();
-    let nextScope = Vec<i64>.new();
-    nextScope.push(1);
     let outNode = Vec<i64>.new();
     outNode.push(-1);
 
-    let endPos = parseValue(
-    arr, i, 0, nextScope, pool,
-    nodeKind, nodeState, nodeScope, nodeValStart, nodeValLen, nodeFirst, nodeLast,
-    edgeKeyStart, edgeKeyLen, edgeChild, edgeNext, outNode
-    );
+    let endPos = parseValue(arr, i, 0, meta, pool, outNode);
     if (endPos < 0) {
         return err(-1);
     }
@@ -1672,19 +1505,16 @@ export function at(arr: str, index: i64): Result<str, i64> {
         return err(-2);
     }
     const arrNode = getI64(outNode, 0);
-    let e = getI64(nodeFirst, arrNode);
+    let e = meta[arrNode * 12 + 5];
     let cur: i64 = 0;
     while (e >= 0) {
         if (cur == index) {
             let out = Vec<u8>.new();
-            serializeNode(
-            getI64(edgeChild, e), pool, nodeKind, nodeValStart, nodeValLen,
-            nodeFirst, edgeKeyStart, edgeKeyLen, edgeChild, edgeNext, out
-            );
+            serializeNode(meta, pool, meta[e * 12 + 3], out);
             return ok(bytesToStr(out));
         }
         cur = cur + 1;
-        e = getI64(edgeNext, e);
+        e = meta[e * 12 + 4];
     }
     return err(-2);
 }
@@ -1703,35 +1533,21 @@ export function asString(raw: str): Result<str, i64> {
 
 export function readString(doc: str, key: str, mut out: Vec<u8>): Result<i64, i64> {
     clearBytes(out);
+    let meta = newArenaMeta();
     let pool = Vec<u8>.new();
-    let nodeKind = Vec<i64>.new();
-    let nodeState = Vec<i64>.new();
-    let nodeScope = Vec<i64>.new();
-    let nodeValStart = Vec<i64>.new();
-    let nodeValLen = Vec<i64>.new();
-    let nodeFirst = Vec<i64>.new();
-    let nodeLast = Vec<i64>.new();
-    let edgeKeyStart = Vec<i64>.new();
-    let edgeKeyLen = Vec<i64>.new();
-    let edgeChild = Vec<i64>.new();
-    let edgeNext = Vec<i64>.new();
-    const root = parseTableOrDocument(
-    doc, pool,
-    nodeKind, nodeState, nodeScope, nodeValStart, nodeValLen, nodeFirst, nodeLast,
-    edgeKeyStart, edgeKeyLen, edgeChild, edgeNext
-    );
+    const root = parseTableOrDocument(doc, meta, pool);
     if (root < 0) {
         return err(-1);
     }
-    const child = findChildByStr(nodeFirst, edgeKeyStart, edgeKeyLen, edgeChild, edgeNext, pool, root, key);
+    const child = findChildByStr(meta, pool, root, key);
     if (child < 0) {
         return err(-2);
     }
-    if (getI64(nodeKind, child) != 5) {
+    if (meta[child * 12 + 0] != 5) {
         return err(-1);
     }
-    const vs = getI64(nodeValStart, child);
-    const vl = getI64(nodeValLen, child);
+    const vs = meta[child * 12 + 3];
+    const vl = meta[child * 12 + 4];
     if (vl < 2 || (pool[vs] as i64) != 34) {
         return err(-1);
     }
@@ -1766,7 +1582,6 @@ export function asInt(raw: str): Result<i64, i64> {
         return err(-1);
     }
     const b0 = byteAt(raw, 0);
-    // Hex / Octal / Binary (non-negative, max i64 = 9223372036854775807)
     if (b0 == 48 && n >= 3) {
         const b1 = byteAt(raw, 1);
         let base: i64 = 0;
@@ -1795,7 +1610,6 @@ export function asInt(raw: str): Result<i64, i64> {
             return ok(acc);
         }
     }
-    // Decimal
     let neg = false;
     let i: i64 = 0;
     if (b0 == 45) {
