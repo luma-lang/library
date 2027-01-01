@@ -16,11 +16,11 @@ LUMA = os.environ.get("LUMA", "luma")
 
 def py_quote_field(value: str) -> str:
     buf = io.StringIO()
-    writer = csv.writer(buf, delimiter=",", quoting=csv.QUOTE_MINIMAL, lineterminator="")
+    writer = csv.writer(buf, delimiter=",", quoting=csv.QUOTE_MINIMAL, lineterminator="\r\n")
     writer.writerow([value, "x"])
     row = buf.getvalue()
-    assert row.endswith(",x")
-    return row[:-2]
+    assert row.endswith(",x\r\n")
+    return row[:-4]
 
 
 def py_encode_rows(rows: list[list[str]], lineterminator: str = "\r\n") -> str:
@@ -81,6 +81,12 @@ def cases(exe: Path):
     assert run("\ufeffid,\"full,name\"\n1,Alice", "header", "full,name") == b"1\n"
     assert run("\ufeffid,\"full,name\"\n1,Alice", "header", "missing") == b"-1\n"
 
+    # Preserve a literal BOM at the start of a field while still accepting
+    # the optional document BOM. Exercise adjacent escapes in both writers.
+    assert run("\ufeffid", "quote", '"\ufeffid"') == b"ok\n"
+    dense = '"' * 4096
+    assert run(dense, "quote", py_quote_field(dense)) == b"ok\n"
+
     # Randomized comparison against Python's csv module (ASCII + quotes + commas + newlines)
     randomizer = random.Random(42)
     alphabet = 'abcXYZ0123 ,;"\'\t\r\n-_'
@@ -100,6 +106,9 @@ def cases(exe: Path):
             for _ in range(num_rows)
         ]
         eol = "\r\n" if trial % 2 == 0 else "\n"
+        # Older Python writers leave CR unquoted if the terminator is LF.
+        if any("\r" in cell for row in rows for cell in row):
+            eol = "\r\n"
         encoded = py_encode_rows(rows, lineterminator=eol)
         if trial % 3 == 0:
             encoded = "\ufeff" + encoded

@@ -29,7 +29,7 @@ println(csv.quote("Hello, \"world\""));
 | Function | Result |
 | --- | --- |
 | `stripBom(s)` | Removes a leading UTF-8 BOM (`EF BB BF`) if present |
-| `validDelim(delim)` | `true` for ASCII byte delimiters other than `"`, `\n`, `\r` |
+| `validDelim(delim)` | `true` for nonzero ASCII byte delimiters other than `"`, `\n`, `\r` |
 | `validate(input)` | `true` for valid comma-delimited RFC 4180 CSV |
 | `validateLine(input, delim)` | `0` if valid, `-1` for invalid delimiter, or 1-based error line |
 | `countRows(input, delim)` | Logical row count, or `-1` on malformed input or invalid delimiter |
@@ -43,6 +43,9 @@ println(csv.quote("Hello, \"world\""));
 `appendCell` and `appendQuoted` write directly into caller-owned `Vec<u8>`
 buffers without replacing existing contents, avoiding per-field string
 allocations.
+
+Readers skip a UTF-8 BOM at the start of a document. Both writers quote
+fields beginning with U+FEFF so the first field keeps that character.
 
 Each lookup validates and scans the input from the start. Use this API for
 small documents and bound the input size in your application.

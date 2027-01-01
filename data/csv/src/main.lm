@@ -10,9 +10,9 @@ export function stripBom(s: str): str {
     return s;
 }
 
-// Guard against non-ASCII or reserved CSV delimiters ('"', '\n', '\r').
+// Guard against NUL, non-ASCII or reserved CSV delimiters ('"', '\n', '\r').
 export function validDelim(delim: i64): bool {
-    return delim >= 0 && delim <= 127 && delim != 34 && delim != 10 && delim != 13;
+    return delim > 0 && delim <= 127 && delim != 34 && delim != 10 && delim != 13;
 }
 
 // Validate RFC 4180 CSV syntax using a single-byte delimiter (e.g. 44 for ',').
@@ -376,30 +376,20 @@ export function appendCell(mut out: Vec<u8>, input: str, targetRow: i64, targetC
     return hasContent && row == targetRow && col == targetCol;
 }
 
-// Quote a CSV field only when it contains the delimiter, '"', '\r', or '\n'.
-export function quoteField(value: str, delim: i64): str {
+// A literal U+FEFF at the start of the first field would be read as a document BOM.
+function needsQuoting(value: str, delim: i64): bool {
+    if (value.startsWith("\xEF\xBB\xBF")) { return true; }
     const n = value.len();
-    let needsQuote = false;
     for (const i of 0..n) {
         const c = value[i] as i64;
-        if (c == delim || c == 34 || c == 10 || c == 13) {
-            needsQuote = true;
-            break;
-        }
+        if (c == delim || c == 34 || c == 10 || c == 13) { return true; }
     }
-    if (!needsQuote) { return value; }
-    let out = "\"";
-    let start = 0;
-    for (const i of 0..n) {
-        if ((value[i] as i64) == 34) {
-            out = out + value.slice(start, i) + "\"\"";
-            start = i + 1;
-        }
-    }
-    if (start < n) {
-        out = out + value.slice(start, n);
-    }
-    return out + "\"";
+    return false;
+}
+
+export function quoteField(value: str, delim: i64): str {
+    if (!needsQuoting(value, delim)) { return value; }
+    return "\"" + value.replace("\"", "\"\"") + "\"";
 }
 
 export function quote(value: str): str {
@@ -409,15 +399,7 @@ export function quote(value: str): str {
 // Append a minimally quoted CSV field into a Vec<u8> buffer (matches data/json).
 export function appendQuoted(mut out: Vec<u8>, value: str, delim: i64) {
     const n = value.len();
-    let needsQuote = false;
-    for (const i of 0..n) {
-        const c = value[i] as i64;
-        if (c == delim || c == 34 || c == 10 || c == 13) {
-            needsQuote = true;
-            break;
-        }
-    }
-    if (!needsQuote) {
+    if (!needsQuoting(value, delim)) {
         for (const i of 0..n) {
             out.push(value[i]);
         }

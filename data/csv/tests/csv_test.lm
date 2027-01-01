@@ -17,11 +17,35 @@ function test_valid_delim(): void {
     assert(!validDelim(13));
     assert(!validDelim(128));
     assert(!validDelim(-1));
+    assert(!validDelim(0));
+    assert(validateLine("a,b", 0) == -1);
     assert(validateLine("a,b", 34) == -1);
     assert(validateLine("a,b", 10) == -1);
     assert(validateLine("a,b", 13) == -1);
     assert(validateLine("a,b", 128) == -1);
     assert(countRows("a,b", 34) == -1);
+}
+
+function test_leading_bom_in_field(): void {
+    const value = "\xEF\xBB\xBFid";
+    const encoded = quote(value);
+    assert(encoded == "\"" + value + "\"");
+    let bytes = Vec<u8>.new();
+    appendQuoted(bytes, value, 44);
+    assert(bufEquals(bytes, encoded));
+    let cell = Vec<u8>.new();
+    assert(appendCell(cell, encoded + ",x", 0, 0, 44));
+    assert(bufEquals(cell, value));
+    assert(findHeader(encoded + ",x", value, 44) == 0);
+}
+
+function test_adjacent_quotes(): void {
+    const value = "a\"\"\"b";
+    const encoded = quoteField(value, 59);
+    assert(encoded == "\"a\"\"\"\"\"\"b\"");
+    let cell = Vec<u8>.new();
+    assert(appendCell(cell, encoded, 0, 0, 59));
+    assert(bufEquals(cell, value));
 }
 
 function test_append_quoted(): void {
