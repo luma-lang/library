@@ -37,6 +37,7 @@ Follow the package links for platform support, native dependencies and examples.
 | [json](data/json/) | Validates JSON, reads typed values and quotes strings | None |
 | [csv](data/csv/) | Validates RFC 4180 CSV, reads cells by index or header and quotes fields | None |
 | [html](data/html/) | Reads elements, attributes and text from UTF-8 HTML pages | None |
+| [toml](data/toml/) | Validates TOML v1.0.0 documents, reads typed values and quotes strings | None |
 | [sqlite](database/sqlite/) | Reads rows and runs transactions with bound values | SQLite 3 |
 | [postgresql](database/postgresql/) | Runs parameterized queries, transactions and migrations | libpq |
 | [orm](database/orm/) | Maps Luma records to PostgreSQL tables | libpq, plus Python 3.11 or later for code generation |

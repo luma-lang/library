@@ -1,0 +1,159 @@
+import * as toml from "../src/main";
+
+function unwrapStr(r: Result<str, i64>): str {
+    switch (r) {
+        case ok(v): return v;
+        case err(_): {
+            assert(false);
+            return "";
+        }
+    }
+}
+
+function unwrapInt(r: Result<i64, i64>): i64 {
+    switch (r) {
+        case ok(v): return v;
+        case err(_): {
+            assert(false);
+            return 0;
+        }
+    }
+}
+
+function unwrapBool(r: Result<bool, i64>): bool {
+    switch (r) {
+        case ok(v): return v;
+        case err(_): {
+            assert(false);
+            return false;
+        }
+    }
+}
+
+function unwrapErrStr(r: Result<str, i64>): i64 {
+    switch (r) {
+        case ok(_): {
+            assert(false);
+            return 0;
+        }
+        case err(e): return e;
+    }
+}
+
+function unwrapErrInt(r: Result<i64, i64>): i64 {
+    switch (r) {
+        case ok(_): {
+            assert(false);
+            return 0;
+        }
+        case err(e): return e;
+    }
+}
+
+function test_parse_luma_toml(): void {
+    const doc = "[package]\nname = \"toml\"\nversion = \"0.1.0\"\nedition = \"2026\"\n\n[lib]\nentry = \"src/main.lm\"\n";
+    assert(toml.valid(doc));
+    const pkg = unwrapStr(toml.get(doc, "package"));
+    assert(unwrapStr(toml.asString(unwrapStr(toml.get(pkg, "name")))) == "toml");
+    assert(unwrapStr(toml.asString(unwrapStr(toml.get(pkg, "version")))) == "0.1.0");
+    assert(unwrapErrStr(toml.get(pkg, "missing")) == -2);
+}
+
+function test_parse_catalog_toml(): void {
+    const doc = "latest = \"0.2.0\"\n\"0.2.0\" = { git = \"https://example.com/lib.git\", subdir = \"data/json\" }\n";
+    assert(toml.valid(doc));
+    assert(unwrapStr(toml.asString(unwrapStr(toml.get(doc, "latest")))) == "0.2.0");
+    const entry = unwrapStr(toml.get(doc, "0.2.0"));
+    assert(unwrapStr(toml.asString(unwrapStr(toml.get(entry, "subdir")))) == "data/json");
+}
+
+function test_dotted_keys_super_table(): void {
+    const doc = "[a.b]\nx = 1\n[a]\ny = 2\n[c]\nd.e = true\nd.f = false\n";
+    assert(toml.valid(doc));
+    const a = unwrapStr(toml.get(doc, "a"));
+    const b = unwrapStr(toml.get(a, "b"));
+    assert(unwrapInt(toml.asInt(unwrapStr(toml.get(b, "x")))) == 1);
+    assert(unwrapInt(toml.asInt(unwrapStr(toml.get(a, "y")))) == 2);
+    const c = unwrapStr(toml.get(doc, "c"));
+    const d = unwrapStr(toml.get(c, "d"));
+    assert(unwrapBool(toml.asBool(unwrapStr(toml.get(d, "e")))) == true);
+    assert(unwrapBool(toml.asBool(unwrapStr(toml.get(d, "f")))) == false);
+}
+
+function test_array_of_tables(): void {
+    const doc = "[[items]]\nname = \"hammer\"\ntags = [\"tool\", \"metal\",]\n\n[[items]]\nname = \"nail\"\ntags = []\n";
+    assert(toml.valid(doc));
+    const items = unwrapStr(toml.get(doc, "items"));
+    const first = unwrapStr(toml.at(items, 0));
+    const second = unwrapStr(toml.at(items, 1));
+    assert(unwrapStr(toml.asString(unwrapStr(toml.get(first, "name")))) == "hammer");
+    assert(unwrapStr(toml.asString(unwrapStr(toml.get(second, "name")))) == "nail");
+    const tags = unwrapStr(toml.get(first, "tags"));
+    assert(unwrapStr(toml.asString(unwrapStr(toml.at(tags, 1)))) == "metal");
+    assert(unwrapErrStr(toml.at(items, 2)) == -2);
+    assert(unwrapErrStr(toml.at(items, -1)) == -2);
+}
+
+function test_strings_and_escapes(): void {
+    const basic = "\"hello\\t\\n\\\"\\\\\\u0041\\U0001F319\"";
+    assert(unwrapStr(toml.asString(basic)) == "hello\t\n\"\\A🌙");
+
+    const lit = "'C:\\Users\\demo'";
+    assert(unwrapStr(toml.asString(lit)) == "C:\\Users\\demo");
+
+    const mlb = "\"\"\"\nline1 \\\n   line2\"\"\"";
+    assert(unwrapStr(toml.asString(mlb)) == "line1 line2");
+
+    const mll = "'''\nraw\\nline'''";
+    assert(unwrapStr(toml.asString(mll)) == "raw\\nline");
+
+    assert(unwrapErrStr(toml.asString("\"\\u0000\"")) == -1);
+    assert(unwrapErrStr(toml.asString("\"\\uD800\"")) == -1);
+}
+
+function test_scalars_and_dates(): void {
+    assert(unwrapInt(toml.asInt("0")) == 0);
+    assert(unwrapInt(toml.asInt("+1_000")) == 1000);
+    assert(unwrapInt(toml.asInt("-42")) == -42);
+    assert(unwrapInt(toml.asInt("0xdead_beef")) == 3735928559);
+    assert(unwrapInt(toml.asInt("0o755")) == 493);
+    assert(unwrapInt(toml.asInt("0b1010_0101")) == 165);
+    assert(unwrapInt(toml.asInt("9223372036854775807")) == 9223372036854775807);
+    assert(unwrapInt(toml.asInt("-9223372036854775808")) == -9223372036854775807 - 1);
+    assert(unwrapErrInt(toml.asInt("9223372036854775808")) == -1);
+    assert(unwrapErrInt(toml.asInt("-9223372036854775809")) == -1);
+    assert(unwrapErrInt(toml.asInt("01")) == -1);
+
+    const doc = "f1 = 3.14\nf2 = -inf\nf3 = nan\nf4 = 1e06\nd1 = 2024-02-29\nd2 = 2024-02-29 12:30:00Z\nt1 = 07:32:00.123\n";
+    assert(toml.valid(doc));
+    assert(unwrapStr(toml.get(doc, "d1")) == "2024-02-29");
+    assert(unwrapStr(toml.get(doc, "d2")) == "2024-02-29 12:30:00Z");
+    assert(!toml.valid("bad_leap = 2023-02-29\n"));
+}
+
+function test_malformed_rejected(): void {
+    assert(!toml.valid("a = 1\na = 2\n"));
+    assert(!toml.valid("[a]\nx = 1\n[a]\ny = 2\n"));
+    assert(!toml.valid("a.b = 1\n[a]\nc = 2\n"));
+    assert(!toml.valid("[a.b]\nx = 1\n[a]\nb.y = 2\n"));
+    assert(!toml.valid("a = { x = 1, }\n"));
+    assert(!toml.valid("a = { x = 1\ny = 2 }\n"));
+    assert(!toml.valid("a = { x = 1 }\na.y = 2\n"));
+    assert(!toml.valid("a = [1]\n[[a]]\nx = 1\n"));
+    assert(!toml.valid("{ a = 1 }"));
+}
+
+function test_read_string_quote(): void {
+    const doc = "msg = " + toml.quote("Hello, \"TOML\"\n🌙") + "\nnum = 123\n";
+    let buf = Vec<u8>.new();
+    const n = unwrapInt(toml.readString(doc, "msg", buf));
+    assert(n > 0);
+    assert(buf.len() == n);
+    assert(unwrapErrInt(toml.readString(doc, "num", buf)) == -1);
+    assert(buf.len() == 0);
+    assert(unwrapErrInt(toml.readString(doc, "missing", buf)) == -2);
+
+    let qbuf = Vec<u8>.new();
+    toml.appendQuoted(qbuf, "a\"b");
+    assert(qbuf.len() == 6);
+}

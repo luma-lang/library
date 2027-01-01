@@ -1,0 +1,191 @@
+import * as toml from "toml";
+import * as os from "os";
+import * as fs from "fs";
+
+function runSelfTest(): bool {
+    const doc = "[package]\nname = \"toml\"\nversion = \"0.1.0\"\nports = [80, 443]\nenabled = true\n";
+    if (!toml.valid(doc)) {
+        return false;
+    }
+    switch (toml.get(doc, "package")) {
+        case err(_): return false;
+        case ok(pkg): {
+            let buf = Vec<u8>.new();
+            switch (toml.readString(pkg, "name", buf)) {
+                case err(_): return false;
+                case ok(n): {
+                    if (n != 4) {
+                        return false;
+                    }
+                }
+            }
+            switch (toml.get(pkg, "ports")) {
+                case err(_): return false;
+                case ok(ports): {
+                    switch (toml.at(ports, 1)) {
+                        case err(_): return false;
+                        case ok(rawPort): {
+                            switch (toml.asInt(rawPort)) {
+                                case err(_): return false;
+                                case ok(v): {
+                                    if (v != 443) {
+                                        return false;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            switch (toml.get(pkg, "enabled")) {
+                case err(_): return false;
+                case ok(rawBool): {
+                    switch (toml.asBool(rawBool)) {
+                        case err(_): return false;
+                        case ok(b): {
+                            if (!b) {
+                                return false;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    let q = Vec<u8>.new();
+    toml.appendQuoted(q, "hi\n\"there\"");
+    if (q.len() != 15) {
+        return false;
+    }
+    return true;
+}
+
+function selfTestResult() {
+    if (runSelfTest()) {
+        println("SELFTEST_OK");
+    } else {
+        println("SELFTEST_FAIL");
+        os.exit(1);
+    }
+}
+
+function readInput(path: str): str {
+    switch (fs.readFile(path)) {
+        case ok(text): return text;
+        case err(_): {
+            println("ERR_READ");
+            os.exit(2);
+            return "";
+        }
+    }
+}
+
+function main() {
+    const argc = os.argc();
+    if (argc < 2) {
+        selfTestResult();
+        return;
+    }
+
+    const cmd = os.argStr(1);
+    if (cmd == "selftest") {
+        selfTestResult();
+        return;
+    }
+
+    if (argc < 3) {
+        println("ERR_ARGS");
+        os.exit(2);
+    }
+
+    const content = readInput(os.argStr(2));
+
+    if (cmd == "valid") {
+        if (toml.valid(content)) {
+            println("1");
+        } else {
+            println("0");
+        }
+        return;
+    }
+
+    if (cmd == "get") {
+        if (argc < 4) {
+            os.exit(2);
+        }
+        switch (toml.get(content, os.argStr(3))) {
+            case ok(v): println("OK:" + v);
+            case err(e): println("ERR:" + e.toString());
+        }
+        return;
+    }
+
+    if (cmd == "at") {
+        if (argc < 4) {
+            os.exit(2);
+        }
+        let idx: i64 = 0;
+        switch (toml.asInt(os.argStr(3))) {
+            case ok(n): idx = n;
+            case err(_): {
+                println("ERR_IDX");
+                os.exit(2);
+            }
+        }
+        switch (toml.at(content, idx)) {
+            case ok(v): println("OK:" + v);
+            case err(e): println("ERR:" + e.toString());
+        }
+        return;
+    }
+
+    if (cmd == "as_string") {
+        switch (toml.asString(content)) {
+            case ok(v): println("OK:" + v);
+            case err(e): println("ERR:" + e.toString());
+        }
+        return;
+    }
+
+    if (cmd == "as_int") {
+        switch (toml.asInt(content)) {
+            case ok(v): println("OK:" + v.toString());
+            case err(e): println("ERR:" + e.toString());
+        }
+        return;
+    }
+
+    if (cmd == "as_bool") {
+        switch (toml.asBool(content)) {
+            case ok(v): {
+                if (v) {
+                    println("OK:true");
+                } else {
+                    println("OK:false");
+                }
+            }
+            case err(e): println("ERR:" + e.toString());
+        }
+        return;
+    }
+
+    if (cmd == "read_string") {
+        if (argc < 4) {
+            os.exit(2);
+        }
+        let out = Vec<u8>.new();
+        switch (toml.readString(content, os.argStr(3), out)) {
+            case ok(n): println("OK:" + n.toString());
+            case err(e): println("ERR:" + e.toString());
+        }
+        return;
+    }
+
+    if (cmd == "quote") {
+        println(toml.quote(content));
+        return;
+    }
+
+    println("ERR_CMD");
+    os.exit(2);
+}

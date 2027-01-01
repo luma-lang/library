@@ -1,0 +1,1836 @@
+// Pure-Luma TOML v1.0.0 parser, validator and quoter (zero native dependencies).
+// Compatible with Luma 0.10.11+.
+
+// ---------------------------------------------------------------------------
+// Low-level Luma primitives (align these 6 helpers with data/json/src/main.lm
+// if method names differ in Luma 0.10.11).
+// ---------------------------------------------------------------------------
+
+function byteAt(s: str, i: i64): i64 {
+    return s[i] as i64;
+}
+
+function pushByte(mut out: Vec<u8>, b: i64) {
+    out.push(b as u8);
+}
+
+function clearBytes(mut out: Vec<u8>) {
+    out.clear();
+}
+
+function bytesToStr(v: Vec<u8>): str {
+    let sb = StringBuilder.new();
+    for (const k of 0..v.len()) {
+        sb.appendByte(v[k]);
+    }
+    return sb.toString();
+}
+
+function getI64(v: Vec<i64>, i: i64): i64 {
+    return v[i];
+}
+
+function setI64(mut v: Vec<i64>, i: i64, val: i64) {
+    v[i] = val;
+}
+
+// ---------------------------------------------------------------------------
+// Constants
+// ---------------------------------------------------------------------------
+
+// ---------------------------------------------------------------------------
+// UTF-8, byte classification & hex helpers
+// ---------------------------------------------------------------------------
+
+function isCont(b: i64): bool {
+    return b >= 128 && b <= 191;
+}
+
+// Validates UTF-8, rejects NUL (0x00) and bare CR (0x0D not followed by 0x0A).
+function validateRawBytes(s: str): bool {
+    const n = s.len();
+    let i: i64 = 0;
+    while (i < n) {
+        const b0 = byteAt(s, i);
+        if (b0 == 0) {
+            return false;
+        }
+        if (b0 == 13) {
+            if (i + 1 >= n || byteAt(s, i + 1) != 10) {
+                return false;
+            }
+            i = i + 2;
+            continue;
+        }
+        if (b0 < 128) {
+            i = i + 1;
+        } else if (b0 >= 194 && b0 <= 223) {
+            if (i + 1 >= n || !isCont(byteAt(s, i + 1))) {
+                return false;
+            }
+            i = i + 2;
+        } else if (b0 >= 224 && b0 <= 239) {
+            if (i + 2 >= n) {
+                return false;
+            }
+            const b1 = byteAt(s, i + 1);
+            const b2 = byteAt(s, i + 2);
+            if (!isCont(b1) || !isCont(b2)) {
+                return false;
+            }
+            if (b0 == 224 && b1 < 160) {
+                return false;
+            }
+            if (b0 == 237 && b1 >= 160) {
+                return false;
+            }
+            i = i + 3;
+        } else if (b0 >= 240 && b0 <= 244) {
+            if (i + 3 >= n) {
+                return false;
+            }
+            const b1 = byteAt(s, i + 1);
+            const b2 = byteAt(s, i + 2);
+            const b3 = byteAt(s, i + 3);
+            if (!isCont(b1) || !isCont(b2) || !isCont(b3)) {
+                return false;
+            }
+            if (b0 == 240 && b1 < 144) {
+                return false;
+            }
+            if (b0 == 244 && b1 >= 144) {
+                return false;
+            }
+            i = i + 4;
+        } else {
+            return false;
+        }
+    }
+    return true;
+}
+
+function isDigit(b: i64): bool {
+    return b >= 48 && b <= 57;
+}
+
+function isBareKeyByte(b: i64): bool {
+    return (b >= 65 && b <= 90)
+    || (b >= 97 && b <= 122)
+    || (b >= 48 && b <= 57)
+    || b == 95
+    || b == 45;
+}
+
+function hexVal(b: i64): i64 {
+    if (b >= 48 && b <= 57) {
+        return b - 48;
+    }
+    if (b >= 65 && b <= 70) {
+        return b - 55;
+    }
+    if (b >= 97 && b <= 102) {
+        return b - 87;
+    }
+    return -1;
+}
+
+function hexUpper(n: i64): i64 {
+    if (n < 10) {
+        return 48 + n;
+    }
+    return 55 + n;
+}
+
+function isIllegalCtrl(b: i64): bool {
+    return (b >= 0 && b <= 8) || (b >= 10 && b <= 31) || b == 127;
+}
+
+function appendUtf8Cp(mut out: Vec<u8>, cp: i64): bool {
+    // Reject NUL (Luma strings are NUL-terminated), surrogates, and > U+10FFFF.
+    if (cp <= 0 || cp > 1114111 || (cp >= 55296 && cp <= 57343)) {
+        return false;
+    }
+    if (cp < 128) {
+        pushByte(out, cp);
+    } else if (cp < 2048) {
+        pushByte(out, 192 + (cp / 64));
+        pushByte(out, 128 + (cp % 64));
+    } else if (cp < 65536) {
+        pushByte(out, 224 + (cp / 4096));
+        pushByte(out, 128 + ((cp / 64) % 64));
+        pushByte(out, 128 + (cp % 64));
+    } else {
+        pushByte(out, 240 + (cp / 262144));
+        pushByte(out, 128 + ((cp / 4096) % 64));
+        pushByte(out, 128 + ((cp / 64) % 64));
+        pushByte(out, 128 + (cp % 64));
+    }
+    return true;
+}
+
+function appendEscapedByte(mut out: Vec<u8>, b: i64) {
+    if (b == 8) {
+        pushByte(out, 92);
+        pushByte(out, 98);
+    } else if (b == 9) {
+        pushByte(out, 92);
+        pushByte(out, 116);
+    } else if (b == 10) {
+        pushByte(out, 92);
+        pushByte(out, 110);
+    } else if (b == 12) {
+        pushByte(out, 92);
+        pushByte(out, 102);
+    } else if (b == 13) {
+        pushByte(out, 92);
+        pushByte(out, 114);
+    } else if (b == 34) {
+        pushByte(out, 92);
+        pushByte(out, 34);
+    } else if (b == 92) {
+        pushByte(out, 92);
+        pushByte(out, 92);
+    } else if (b < 32 || b == 127) {
+        pushByte(out, 92);
+        pushByte(out, 117);
+        pushByte(out, 48);
+        pushByte(out, 48);
+        pushByte(out, hexUpper(b / 16));
+        pushByte(out, hexUpper(b % 16));
+    } else {
+        pushByte(out, b);
+    }
+}
+
+export function appendQuoted(mut out: Vec<u8>, text: str) {
+    pushByte(out, 34);
+    const n = text.len();
+    let i: i64 = 0;
+    while (i < n) {
+        appendEscapedByte(out, byteAt(text, i));
+        i = i + 1;
+    }
+    pushByte(out, 34);
+}
+
+export function quote(text: str): str {
+    let out = Vec<u8>.new();
+    appendQuoted(out, text);
+    return bytesToStr(out);
+}
+
+function appendQuotedPool(mut out: Vec<u8>, pool: Vec<u8>, start: i64, len: i64) {
+    pushByte(out, 34);
+    let i: i64 = 0;
+    while (i < len) {
+        appendEscapedByte(out, pool[start + i] as i64);
+        i = i + 1;
+    }
+    pushByte(out, 34);
+}
+
+function isBareKeyPool(pool: Vec<u8>, start: i64, len: i64): bool {
+    if (len <= 0) {
+        return false;
+    }
+    let i: i64 = 0;
+    while (i < len) {
+        if (!isBareKeyByte(pool[start + i] as i64)) {
+            return false;
+        }
+        i = i + 1;
+    }
+    return true;
+}
+
+function poolEqSlice(pool: Vec<u8>, s1: i64, l1: i64, s2: i64, l2: i64): bool {
+    if (l1 != l2) {
+        return false;
+    }
+    let i: i64 = 0;
+    while (i < l1) {
+        if ((pool[s1 + i] as i64) != (pool[s2 + i] as i64)) {
+            return false;
+        }
+        i = i + 1;
+    }
+    return true;
+}
+
+function poolEqStr(pool: Vec<u8>, start: i64, len: i64, s: str): bool {
+    if (len != s.len()) {
+        return false;
+    }
+    let i: i64 = 0;
+    while (i < len) {
+        if ((pool[start + i] as i64) != byteAt(s, i)) {
+            return false;
+        }
+        i = i + 1;
+    }
+    return true;
+}
+
+// ---------------------------------------------------------------------------
+// TOML String Parser (basic, literal, multiline basic, multiline literal)
+// ---------------------------------------------------------------------------
+
+function parseEscape(src: str, pos: i64, mut out: Vec<u8>): i64 {
+    const n = src.len();
+    if (pos >= n) {
+        return -1;
+    }
+    const c = byteAt(src, pos);
+    if (c == 98) {
+        pushByte(out, 8);
+        return pos + 1;
+    }
+    if (c == 116) {
+        pushByte(out, 9);
+        return pos + 1;
+    }
+    if (c == 110) {
+        pushByte(out, 10);
+        return pos + 1;
+    }
+    if (c == 102) {
+        pushByte(out, 12);
+        return pos + 1;
+    }
+    if (c == 114) {
+        pushByte(out, 13);
+        return pos + 1;
+    }
+    if (c == 34) {
+        pushByte(out, 34);
+        return pos + 1;
+    }
+    if (c == 92) {
+        pushByte(out, 92);
+        return pos + 1;
+    }
+    if (c == 117 || c == 85) {
+        let count: i64 = 4;
+        if (c == 85) {
+            count = 8;
+        }
+        if (pos + 1 + count > n) {
+            return -1;
+        }
+        let cp: i64 = 0;
+        let k: i64 = 0;
+        while (k < count) {
+            const hv = hexVal(byteAt(src, pos + 1 + k));
+            if (hv < 0) {
+                return -1;
+            }
+            cp = cp * 16 + hv;
+            k = k + 1;
+        }
+        if (!appendUtf8Cp(out, cp)) {
+            return -1;
+        }
+        return pos + 1 + count;
+    }
+    return -1;
+}
+
+function parseTomlString(src: str, pos: i64, allowMultiline: bool, mut out: Vec<u8>): i64 {
+    const n = src.len();
+    if (pos >= n) {
+        return -1;
+    }
+    const first = byteAt(src, pos);
+    if (first == 34) {
+        if (pos + 2 < n && byteAt(src, pos + 1) == 34 && byteAt(src, pos + 2) == 34) {
+            if (!allowMultiline) {
+                return -1;
+            }
+            let i = pos + 3;
+            if (i < n && byteAt(src, i) == 13 && i + 1 < n && byteAt(src, i + 1) == 10) {
+                i = i + 2;
+            } else if (i < n && byteAt(src, i) == 10) {
+                i = i + 1;
+            }
+            while (i < n) {
+                const b = byteAt(src, i);
+                if (b == 34) {
+                    let q: i64 = 0;
+                    while (i + q < n && byteAt(src, i + q) == 34) {
+                        q = q + 1;
+                    }
+                    if (q <= 2) {
+                        let k: i64 = 0;
+                        while (k < q) {
+                            pushByte(out, 34);
+                            k = k + 1;
+                        }
+                        i = i + q;
+                    } else if (q <= 5) {
+                        let extra = q - 3;
+                        let k: i64 = 0;
+                        while (k < extra) {
+                            pushByte(out, 34);
+                            k = k + 1;
+                        }
+                        return i + q;
+                    } else {
+                        return -1;
+                    }
+                } else if (b == 92) {
+                    if (i + 1 >= n) {
+                        return -1;
+                    }
+                    const nx = byteAt(src, i + 1);
+                    if (nx == 32 || nx == 9 || nx == 10 || nx == 13) {
+                        let j = i + 1;
+                        while (j < n && (byteAt(src, j) == 32 || byteAt(src, j) == 9)) {
+                            j = j + 1;
+                        }
+                        if (j >= n || (byteAt(src, j) != 10 && byteAt(src, j) != 13)) {
+                            return -1;
+                        }
+                        while (j < n) {
+                            const w = byteAt(src, j);
+                            if (w == 32 || w == 9 || w == 10 || w == 13) {
+                                j = j + 1;
+                            } else {
+                                break;
+                            }
+                        }
+                        i = j;
+                    } else {
+                        const nextPos = parseEscape(src, i + 1, out);
+                        if (nextPos < 0) {
+                            return -1;
+                        }
+                        i = nextPos;
+                    }
+                } else if (b == 10) {
+                    pushByte(out, 10);
+                    i = i + 1;
+                } else if (b == 13) {
+                    pushByte(out, 13);
+                    pushByte(out, 10);
+                    i = i + 2;
+                } else if (isIllegalCtrl(b)) {
+                    return -1;
+                } else {
+                    pushByte(out, b);
+                    i = i + 1;
+                }
+            }
+            return -1;
+        }
+        // Single-line basic string
+        let i = pos + 1;
+        while (i < n) {
+            const b = byteAt(src, i);
+            if (b == 34) {
+                return i + 1;
+            }
+            if (b == 92) {
+                const nextPos = parseEscape(src, i + 1, out);
+                if (nextPos < 0) {
+                    return -1;
+                }
+                i = nextPos;
+            } else if (isIllegalCtrl(b)) {
+                return -1;
+            } else {
+                pushByte(out, b);
+                i = i + 1;
+            }
+        }
+        return -1;
+    }
+    if (first == 39) {
+        if (pos + 2 < n && byteAt(src, pos + 1) == 39 && byteAt(src, pos + 2) == 39) {
+            if (!allowMultiline) {
+                return -1;
+            }
+            let i = pos + 3;
+            if (i < n && byteAt(src, i) == 13 && i + 1 < n && byteAt(src, i + 1) == 10) {
+                i = i + 2;
+            } else if (i < n && byteAt(src, i) == 10) {
+                i = i + 1;
+            }
+            while (i < n) {
+                const b = byteAt(src, i);
+                if (b == 39) {
+                    let q: i64 = 0;
+                    while (i + q < n && byteAt(src, i + q) == 39) {
+                        q = q + 1;
+                    }
+                    if (q <= 2) {
+                        let k: i64 = 0;
+                        while (k < q) {
+                            pushByte(out, 39);
+                            k = k + 1;
+                        }
+                        i = i + q;
+                    } else if (q <= 5) {
+                        let extra = q - 3;
+                        let k: i64 = 0;
+                        while (k < extra) {
+                            pushByte(out, 39);
+                            k = k + 1;
+                        }
+                        return i + q;
+                    } else {
+                        return -1;
+                    }
+                } else if (b == 10) {
+                    pushByte(out, 10);
+                    i = i + 1;
+                } else if (b == 13) {
+                    pushByte(out, 13);
+                    pushByte(out, 10);
+                    i = i + 2;
+                } else if (isIllegalCtrl(b)) {
+                    return -1;
+                } else {
+                    pushByte(out, b);
+                    i = i + 1;
+                }
+            }
+            return -1;
+        }
+        // Single-line literal string
+        let i = pos + 1;
+        while (i < n) {
+            const b = byteAt(src, i);
+            if (b == 39) {
+                return i + 1;
+            }
+            if (isIllegalCtrl(b)) {
+                return -1;
+            }
+            pushByte(out, b);
+            i = i + 1;
+        }
+        return -1;
+    }
+    return -1;
+}
+
+// ---------------------------------------------------------------------------
+// Scalar Validators (bool, int, float, RFC 3339 date/time)
+// ---------------------------------------------------------------------------
+
+function sliceEq(src: str, start: i64, end: i64, lit: str): bool {
+    if (end - start != lit.len()) {
+        return false;
+    }
+    let i: i64 = 0;
+    while (i < lit.len()) {
+        if (byteAt(src, start + i) != byteAt(lit, i)) {
+            return false;
+        }
+        i = i + 1;
+    }
+    return true;
+}
+
+function isValidBoolSlice(src: str, start: i64, end: i64): bool {
+    return sliceEq(src, start, end, "true") || sliceEq(src, start, end, "false");
+}
+
+function isValidBaseDigits(src: str, start: i64, end: i64, base: i64): bool {
+    if (start >= end) {
+        return false;
+    }
+    let prevUnderscore = false;
+    let i = start;
+    while (i < end) {
+        const b = byteAt(src, i);
+        if (b == 95) {
+            if (i == start || i + 1 == end || prevUnderscore) {
+                return false;
+            }
+            prevUnderscore = true;
+        } else {
+            const v = hexVal(b);
+            if (v < 0 || v >= base) {
+                return false;
+            }
+            prevUnderscore = false;
+        }
+        i = i + 1;
+    }
+    return true;
+}
+
+function isValidDecIntBody(src: str, start: i64, end: i64): bool {
+    if (start >= end) {
+        return false;
+    }
+    const first = byteAt(src, start);
+    if (!isDigit(first)) {
+        return false;
+    }
+    if (first == 48) {
+        return start + 1 == end;
+    }
+    return isValidBaseDigits(src, start, end, 10);
+}
+
+function isValidIntSlice(src: str, start: i64, end: i64): bool {
+    if (start >= end) {
+        return false;
+    }
+    const b0 = byteAt(src, start);
+    if (b0 == 43 || b0 == 45) {
+        return isValidDecIntBody(src, start + 1, end);
+    }
+    if (b0 == 48 && start + 1 < end) {
+        const b1 = byteAt(src, start + 1);
+        if (b1 == 120) {
+            return isValidBaseDigits(src, start + 2, end, 16);
+        }
+        if (b1 == 111) {
+            return isValidBaseDigits(src, start + 2, end, 8);
+        }
+        if (b1 == 98) {
+            return isValidBaseDigits(src, start + 2, end, 2);
+        }
+        return false;
+    }
+    return isValidDecIntBody(src, start, end);
+}
+
+function isValidFloatSlice(src: str, start: i64, end: i64): bool {
+    if (sliceEq(src, start, end, "inf")
+    || sliceEq(src, start, end, "+inf")
+    || sliceEq(src, start, end, "-inf")
+    || sliceEq(src, start, end, "nan")
+    || sliceEq(src, start, end, "+nan")
+    || sliceEq(src, start, end, "-nan")) {
+        return true;
+    }
+    let i = start;
+    if (i < end && (byteAt(src, i) == 43 || byteAt(src, i) == 45)) {
+        i = i + 1;
+    }
+    const intStart = i;
+    while (i < end && (isDigit(byteAt(src, i)) || byteAt(src, i) == 95)) {
+        i = i + 1;
+    }
+    if (!isValidDecIntBody(src, intStart, i)) {
+        return false;
+    }
+    let hasFrac = false;
+    let hasExp = false;
+    if (i < end && byteAt(src, i) == 46) {
+        hasFrac = true;
+        i = i + 1;
+        const fracStart = i;
+        while (i < end && (isDigit(byteAt(src, i)) || byteAt(src, i) == 95)) {
+            i = i + 1;
+        }
+        if (!isValidBaseDigits(src, fracStart, i, 10)) {
+            return false;
+        }
+    }
+    if (i < end && (byteAt(src, i) == 101 || byteAt(src, i) == 69)) {
+        hasExp = true;
+        i = i + 1;
+        if (i < end && (byteAt(src, i) == 43 || byteAt(src, i) == 45)) {
+            i = i + 1;
+        }
+        if (!isValidBaseDigits(src, i, end, 10)) {
+            return false;
+        }
+        i = end;
+    }
+    return i == end && (hasFrac || hasExp);
+}
+
+function parse2Digits(src: str, pos: i64): i64 {
+    const a = byteAt(src, pos);
+    const b = byteAt(src, pos + 1);
+    if (!isDigit(a) || !isDigit(b)) {
+        return -1;
+    }
+    return (a - 48) * 10 + (b - 48);
+}
+
+function parse4Digits(src: str, pos: i64): i64 {
+    const hi = parse2Digits(src, pos);
+    const lo = parse2Digits(src, pos + 2);
+    if (hi < 0 || lo < 0) {
+        return -1;
+    }
+    return hi * 100 + lo;
+}
+
+function isLeapYear(y: i64): bool {
+    return (y % 4 == 0) && ((y % 100 != 0) || (y % 400 == 0));
+}
+
+function daysInMonth(y: i64, m: i64): i64 {
+    if (m == 1 || m == 3 || m == 5 || m == 7 || m == 8 || m == 10 || m == 12) {
+        return 31;
+    }
+    if (m == 4 || m == 6 || m == 9 || m == 11) {
+        return 30;
+    }
+    if (m == 2) {
+        if (isLeapYear(y)) {
+            return 29;
+        }
+        return 28;
+    }
+    return 0;
+}
+
+function isValidDateAt(src: str, pos: i64, end: i64): bool {
+    if (pos + 10 > end) {
+        return false;
+    }
+    if (byteAt(src, pos + 4) != 45 || byteAt(src, pos + 7) != 45) {
+        return false;
+    }
+    const y = parse4Digits(src, pos);
+    const m = parse2Digits(src, pos + 5);
+    const d = parse2Digits(src, pos + 8);
+    if (y < 0 || m < 1 || m > 12 || d < 1 || d > daysInMonth(y, m)) {
+        return false;
+    }
+    return true;
+}
+
+// Parses HH:MM:SS[.frac], returns end index or -1.
+function parseTimePart(src: str, pos: i64, end: i64): i64 {
+    if (pos + 8 > end) {
+        return -1;
+    }
+    if (byteAt(src, pos + 2) != 58 || byteAt(src, pos + 5) != 58) {
+        return -1;
+    }
+    const hh = parse2Digits(src, pos);
+    const mm = parse2Digits(src, pos + 3);
+    const ss = parse2Digits(src, pos + 6);
+    if (hh < 0 || hh > 23 || mm < 0 || mm > 59 || ss < 0 || ss > 59) {
+        return -1;
+    }
+    let i = pos + 8;
+    if (i < end && byteAt(src, i) == 46) {
+        i = i + 1;
+        const fracStart = i;
+        while (i < end && isDigit(byteAt(src, i))) {
+            i = i + 1;
+        }
+        if (i == fracStart) {
+            return -1;
+        }
+    }
+    return i;
+}
+
+function isValidDateTimeSlice(src: str, start: i64, end: i64): bool {
+    const len = end - start;
+    // Local Time
+    if (len >= 8 && byteAt(src, start + 2) == 58) {
+        return parseTimePart(src, start, end) == end;
+    }
+    // Date / DateTime
+    if (!isValidDateAt(src, start, end)) {
+        return false;
+    }
+    if (len == 10) {
+        return true;
+    }
+    const sep = byteAt(src, start + 10);
+    if (sep != 84 && sep != 116 && sep != 32) {
+        return false;
+    }
+    const afterTime = parseTimePart(src, start + 11, end);
+    if (afterTime < 0) {
+        return false;
+    }
+    if (afterTime == end) {
+        return true;
+    }
+    const z = byteAt(src, afterTime);
+    if ((z == 90 || z == 122) && afterTime + 1 == end) {
+        return true;
+    }
+    if ((z == 43 || z == 45) && afterTime + 6 == end && byteAt(src, afterTime + 3) == 58) {
+        const oh = parse2Digits(src, afterTime + 1);
+        const om = parse2Digits(src, afterTime + 4);
+        return oh >= 0 && oh <= 23 && om >= 0 && om <= 59;
+    }
+    return false;
+}
+
+function isValidNonStringScalar(src: str, start: i64, end: i64): bool {
+    if (start >= end) {
+        return false;
+    }
+    if (isValidBoolSlice(src, start, end)) {
+        return true;
+    }
+    if (isValidIntSlice(src, start, end)) {
+        return true;
+    }
+    if (isValidFloatSlice(src, start, end)) {
+        return true;
+    }
+    if (isValidDateTimeSlice(src, start, end)) {
+        return true;
+    }
+    return false;
+}
+
+// ---------------------------------------------------------------------------
+// Arena-based TOML Document Parser
+// ---------------------------------------------------------------------------
+
+function newNode(
+mut nodeKind: Vec<i64>,
+mut nodeState: Vec<i64>,
+mut nodeScope: Vec<i64>,
+mut nodeValStart: Vec<i64>,
+mut nodeValLen: Vec<i64>,
+mut nodeFirst: Vec<i64>,
+mut nodeLast: Vec<i64>,
+kind: i64,
+state: i64,
+scope: i64,
+valStart: i64,
+valLen: i64
+): i64 {
+    const id = nodeKind.len();
+    nodeKind.push(kind);
+    nodeState.push(state);
+    nodeScope.push(scope);
+    nodeValStart.push(valStart);
+    nodeValLen.push(valLen);
+    nodeFirst.push(-1);
+    nodeLast.push(-1);
+    return id;
+}
+
+function addEdge(
+mut nodeFirst: Vec<i64>,
+mut nodeLast: Vec<i64>,
+mut edgeKeyStart: Vec<i64>,
+mut edgeKeyLen: Vec<i64>,
+mut edgeChild: Vec<i64>,
+mut edgeNext: Vec<i64>,
+parent: i64,
+keyStart: i64,
+keyLen: i64,
+child: i64
+) {
+    const eid = edgeChild.len();
+    edgeKeyStart.push(keyStart);
+    edgeKeyLen.push(keyLen);
+    edgeChild.push(child);
+    edgeNext.push(-1);
+    const last = getI64(nodeLast, parent);
+    if (last < 0) {
+        setI64(nodeFirst, parent, eid);
+        setI64(nodeLast, parent, eid);
+    } else {
+        setI64(edgeNext, last, eid);
+        setI64(nodeLast, parent, eid);
+    }
+}
+
+function findChildByPool(
+nodeFirst: Vec<i64>,
+edgeKeyStart: Vec<i64>,
+edgeKeyLen: Vec<i64>,
+edgeChild: Vec<i64>,
+edgeNext: Vec<i64>,
+pool: Vec<u8>,
+parent: i64,
+keyStart: i64,
+keyLen: i64
+): i64 {
+    let e = getI64(nodeFirst, parent);
+    while (e >= 0) {
+        if (poolEqSlice(pool, getI64(edgeKeyStart, e), getI64(edgeKeyLen, e), keyStart, keyLen)) {
+            return getI64(edgeChild, e);
+        }
+        e = getI64(edgeNext, e);
+    }
+    return -1;
+}
+
+function findChildByStr(
+nodeFirst: Vec<i64>,
+edgeKeyStart: Vec<i64>,
+edgeKeyLen: Vec<i64>,
+edgeChild: Vec<i64>,
+edgeNext: Vec<i64>,
+pool: Vec<u8>,
+parent: i64,
+key: str
+): i64 {
+    let e = getI64(nodeFirst, parent);
+    while (e >= 0) {
+        if (poolEqStr(pool, getI64(edgeKeyStart, e), getI64(edgeKeyLen, e), key)) {
+            return getI64(edgeChild, e);
+        }
+        e = getI64(edgeNext, e);
+    }
+    return -1;
+}
+
+function skipWsInline(src: str, pos: i64): i64 {
+    const n = src.len();
+    let i = pos;
+    while (i < n && (byteAt(src, i) == 32 || byteAt(src, i) == 9)) {
+        i = i + 1;
+    }
+    return i;
+}
+
+// Skips comment (# ... up to newline/EOF) and validates comment bytes.
+function skipComment(src: str, pos: i64): i64 {
+    const n = src.len();
+    let i = pos + 1;
+    while (i < n) {
+        const b = byteAt(src, i);
+        if (b == 10 || b == 13) {
+            return i;
+        }
+        if (isIllegalCtrl(b)) {
+            return -1;
+        }
+        i = i + 1;
+    }
+    return i;
+}
+
+// Skips whitespace, newlines, and comments. Returns -1 on bad comment byte.
+function skipWsNlComment(src: str, pos: i64): i64 {
+    const n = src.len();
+    let i = pos;
+    while (i < n) {
+        const b = byteAt(src, i);
+        if (b == 32 || b == 9 || b == 10 || b == 13) {
+            i = i + 1;
+        } else if (b == 35) {
+            i = skipComment(src, i);
+            if (i < 0) {
+                return -1;
+            }
+        } else {
+            break;
+        }
+    }
+    return i;
+}
+
+// Expects optional inline ws, optional comment, then newline or EOF.
+function expectLineEnd(src: str, pos: i64): i64 {
+    const n = src.len();
+    let i = skipWsInline(src, pos);
+    if (i < n && byteAt(src, i) == 35) {
+        i = skipComment(src, i);
+        if (i < 0) {
+            return -1;
+        }
+    }
+    if (i >= n) {
+        return i;
+    }
+    if (byteAt(src, i) == 10) {
+        return i + 1;
+    }
+    if (byteAt(src, i) == 13) {
+        return i + 2;
+    }
+    return -1;
+}
+
+function parseSimpleKey(src: str, pos: i64, mut pool: Vec<u8>, mut keyStarts: Vec<i64>, mut keyLens: Vec<i64>): i64 {
+    const n = src.len();
+    if (pos >= n) {
+        return -1;
+    }
+    const b = byteAt(src, pos);
+    const start = pool.len();
+    if (b == 34 || b == 39) {
+        const nextPos = parseTomlString(src, pos, false, pool);
+        if (nextPos < 0) {
+            return -1;
+        }
+        keyStarts.push(start);
+        keyLens.push(pool.len() - start);
+        return nextPos;
+    }
+    if (!isBareKeyByte(b)) {
+        return -1;
+    }
+    let i = pos;
+    while (i < n && isBareKeyByte(byteAt(src, i))) {
+        pushByte(pool, byteAt(src, i));
+        i = i + 1;
+    }
+    keyStarts.push(start);
+    keyLens.push(pool.len() - start);
+    return i;
+}
+
+function parseKeyPath(src: str, pos: i64, mut pool: Vec<u8>, mut keyStarts: Vec<i64>, mut keyLens: Vec<i64>): i64 {
+    let i = skipWsInline(src, pos);
+    i = parseSimpleKey(src, i, pool, keyStarts, keyLens);
+    if (i < 0) {
+        return -1;
+    }
+    const n = src.len();
+    while (true) {
+        const afterWs = skipWsInline(src, i);
+        if (afterWs < n && byteAt(src, afterWs) == 46) {
+            const afterDot = skipWsInline(src, afterWs + 1);
+            i = parseSimpleKey(src, afterDot, pool, keyStarts, keyLens);
+            if (i < 0) {
+                return -1;
+            }
+        } else {
+            return i;
+        }
+    }
+    return -1;
+}
+
+function isTokenStop(b: i64): bool {
+    return b == 32 || b == 9 || b == 10 || b == 13 || b == 44 || b == 93 || b == 125 || b == 35;
+}
+
+function scanNonStringTokenEnd(src: str, pos: i64): i64 {
+    const n = src.len();
+    let i = pos;
+    while (i < n && !isTokenStop(byteAt(src, i))) {
+        i = i + 1;
+    }
+    // RFC 3339 date followed by single space and time (e.g. "2024-02-29 12:00:00Z").
+    if (i - pos == 10
+    && isValidDateAt(src, pos, i)
+    && i + 1 < n
+    && byteAt(src, i) == 32
+    && isDigit(byteAt(src, i + 1))) {
+        i = i + 1;
+        while (i < n && !isTokenStop(byteAt(src, i))) {
+            i = i + 1;
+        }
+    }
+    return i;
+}
+
+function parseValue(
+src: str,
+pos: i64,
+depth: i64,
+mut nextScope: Vec<i64>,
+mut pool: Vec<u8>,
+mut nodeKind: Vec<i64>,
+mut nodeState: Vec<i64>,
+mut nodeScope: Vec<i64>,
+mut nodeValStart: Vec<i64>,
+mut nodeValLen: Vec<i64>,
+mut nodeFirst: Vec<i64>,
+mut nodeLast: Vec<i64>,
+mut edgeKeyStart: Vec<i64>,
+mut edgeKeyLen: Vec<i64>,
+mut edgeChild: Vec<i64>,
+mut edgeNext: Vec<i64>,
+mut outNode: Vec<i64>
+): i64 {
+    const n = src.len();
+    if (pos >= n) {
+        return -1;
+    }
+    const b = byteAt(src, pos);
+
+    // String
+    if (b == 34 || b == 39) {
+        let decoded = Vec<u8>.new();
+        const nextPos = parseTomlString(src, pos, true, decoded);
+        if (nextPos < 0) {
+            return -1;
+        }
+        const valStart = pool.len();
+        appendQuotedPool(pool, decoded, 0, decoded.len());
+        const nid = newNode(
+        nodeKind, nodeState, nodeScope, nodeValStart, nodeValLen, nodeFirst, nodeLast,
+        5, 4, -1, valStart, pool.len() - valStart
+        );
+        setI64(outNode, 0, nid);
+        return nextPos;
+    }
+
+    // Array
+    if (b == 91) {
+        if (depth >= 64) {
+            return -1;
+        }
+        const arrNode = newNode(
+        nodeKind, nodeState, nodeScope, nodeValStart, nodeValLen, nodeFirst, nodeLast,
+        3, 4, -1, -1, 0
+        );
+        let i = skipWsNlComment(src, pos + 1);
+        if (i < 0 || i >= n) {
+            return -1;
+        }
+        if (byteAt(src, i) == 93) {
+            setI64(outNode, 0, arrNode);
+            return i + 1;
+        }
+        while (true) {
+            let elemOut = Vec<i64>.new();
+            elemOut.push(-1);
+            i = parseValue(
+            src, i, depth + 1, nextScope, pool,
+            nodeKind, nodeState, nodeScope, nodeValStart, nodeValLen, nodeFirst, nodeLast,
+            edgeKeyStart, edgeKeyLen, edgeChild, edgeNext, elemOut
+            );
+            if (i < 0) {
+                return -1;
+            }
+            addEdge(nodeFirst, nodeLast, edgeKeyStart, edgeKeyLen, edgeChild, edgeNext, arrNode, -1, 0, getI64(elemOut, 0));
+            i = skipWsNlComment(src, i);
+            if (i < 0 || i >= n) {
+                return -1;
+            }
+            const sep = byteAt(src, i);
+            if (sep == 93) {
+                setI64(outNode, 0, arrNode);
+                return i + 1;
+            }
+            if (sep == 44) {
+                i = skipWsNlComment(src, i + 1);
+                if (i < 0 || i >= n) {
+                    return -1;
+                }
+                if (byteAt(src, i) == 93) {
+                    setI64(outNode, 0, arrNode);
+                    return i + 1;
+                }
+            } else {
+                return -1;
+            }
+        }
+        return -1;
+    }
+
+    // Inline table
+    if (b == 123) {
+        if (depth >= 64) {
+            return -1;
+        }
+        const myScope = getI64(nextScope, 0);
+        setI64(nextScope, 0, myScope + 1);
+        const tblNode = newNode(
+        nodeKind, nodeState, nodeScope, nodeValStart, nodeValLen, nodeFirst, nodeLast,
+        2, 4, myScope, -1, 0
+        );
+        let i = skipWsInline(src, pos + 1);
+        if (i >= n) {
+            return -1;
+        }
+        if (byteAt(src, i) == 125) {
+            setI64(outNode, 0, tblNode);
+            return i + 1;
+        }
+        while (true) {
+            i = parseKeyValueInto(
+            src, i, depth + 1, tblNode, myScope, nextScope, pool,
+            nodeKind, nodeState, nodeScope, nodeValStart, nodeValLen, nodeFirst, nodeLast,
+            edgeKeyStart, edgeKeyLen, edgeChild, edgeNext
+            );
+            if (i < 0) {
+                return -1;
+            }
+            i = skipWsInline(src, i);
+            if (i >= n) {
+                return -1;
+            }
+            const sep = byteAt(src, i);
+            if (sep == 125) {
+                setI64(outNode, 0, tblNode);
+                return i + 1;
+            }
+            if (sep == 44) {
+                i = skipWsInline(src, i + 1);
+                if (i >= n || byteAt(src, i) == 125) {
+                    // Trailing comma is forbidden in TOML 1.0.0 inline tables.
+                    return -1;
+                }
+            } else {
+                return -1;
+            }
+        }
+        return -1;
+    }
+
+    // Non-string scalar (bool, int, float, RFC 3339 date/time)
+    const end = scanNonStringTokenEnd(src, pos);
+    if (!isValidNonStringScalar(src, pos, end)) {
+        return -1;
+    }
+    const valStart = pool.len();
+    let k = pos;
+    while (k < end) {
+        pushByte(pool, byteAt(src, k));
+        k = k + 1;
+    }
+    const nid = newNode(
+    nodeKind, nodeState, nodeScope, nodeValStart, nodeValLen, nodeFirst, nodeLast,
+    5, 4, -1, valStart, end - pos
+    );
+    setI64(outNode, 0, nid);
+    return end;
+}
+
+function parseKeyValueInto(
+src: str,
+pos: i64,
+depth: i64,
+targetTable: i64,
+curScope: i64,
+mut nextScope: Vec<i64>,
+mut pool: Vec<u8>,
+mut nodeKind: Vec<i64>,
+mut nodeState: Vec<i64>,
+mut nodeScope: Vec<i64>,
+mut nodeValStart: Vec<i64>,
+mut nodeValLen: Vec<i64>,
+mut nodeFirst: Vec<i64>,
+mut nodeLast: Vec<i64>,
+mut edgeKeyStart: Vec<i64>,
+mut edgeKeyLen: Vec<i64>,
+mut edgeChild: Vec<i64>,
+mut edgeNext: Vec<i64>
+): i64 {
+    let keyStarts = Vec<i64>.new();
+    let keyLens = Vec<i64>.new();
+    let i = parseKeyPath(src, pos, pool, keyStarts, keyLens);
+    if (i < 0) {
+        return -1;
+    }
+    i = skipWsInline(src, i);
+    if (i >= src.len() || byteAt(src, i) != 61) {
+        return -1;
+    }
+    i = skipWsInline(src, i + 1);
+
+    // Traverse/create intermediate dotted-key tables.
+    let cur = targetTable;
+    const segCount = keyStarts.len();
+    let s: i64 = 0;
+    while (s < segCount - 1) {
+        const ks = getI64(keyStarts, s);
+        const kl = getI64(keyLens, s);
+        const existing = findChildByPool(nodeFirst, edgeKeyStart, edgeKeyLen, edgeChild, edgeNext, pool, cur, ks, kl);
+        if (existing < 0) {
+            const sub = newNode(
+            nodeKind, nodeState, nodeScope, nodeValStart, nodeValLen, nodeFirst, nodeLast,
+            1, 3, curScope, -1, 0
+            );
+            addEdge(nodeFirst, nodeLast, edgeKeyStart, edgeKeyLen, edgeChild, edgeNext, cur, ks, kl, sub);
+            cur = sub;
+        } else {
+            if (getI64(nodeKind, existing) != 1
+            || getI64(nodeState, existing) != 3
+            || getI64(nodeScope, existing) != curScope) {
+                return -1;
+            }
+            cur = existing;
+        }
+        s = s + 1;
+    }
+
+    const lastKs = getI64(keyStarts, segCount - 1);
+    const lastKl = getI64(keyLens, segCount - 1);
+    if (findChildByPool(nodeFirst, edgeKeyStart, edgeKeyLen, edgeChild, edgeNext, pool, cur, lastKs, lastKl) >= 0) {
+        return -1;
+    }
+
+    let valOut = Vec<i64>.new();
+    valOut.push(-1);
+    i = parseValue(
+    src, i, depth, nextScope, pool,
+    nodeKind, nodeState, nodeScope, nodeValStart, nodeValLen, nodeFirst, nodeLast,
+    edgeKeyStart, edgeKeyLen, edgeChild, edgeNext, valOut
+    );
+    if (i < 0) {
+        return -1;
+    }
+    addEdge(nodeFirst, nodeLast, edgeKeyStart, edgeKeyLen, edgeChild, edgeNext, cur, lastKs, lastKl, getI64(valOut, 0));
+    return i;
+}
+
+// Parses a full root TOML document into arena, returns root node id (0) or -1.
+function parseRootDocument(
+src: str,
+mut pool: Vec<u8>,
+mut nodeKind: Vec<i64>,
+mut nodeState: Vec<i64>,
+mut nodeScope: Vec<i64>,
+mut nodeValStart: Vec<i64>,
+mut nodeValLen: Vec<i64>,
+mut nodeFirst: Vec<i64>,
+mut nodeLast: Vec<i64>,
+mut edgeKeyStart: Vec<i64>,
+mut edgeKeyLen: Vec<i64>,
+mut edgeChild: Vec<i64>,
+mut edgeNext: Vec<i64>
+): i64 {
+    if (!validateRawBytes(src)) {
+        return -1;
+    }
+    let nextScope = Vec<i64>.new();
+    nextScope.push(1);
+    const root = newNode(
+    nodeKind, nodeState, nodeScope, nodeValStart, nodeValLen, nodeFirst, nodeLast,
+    1, 1, 0, -1, 0
+    );
+    let curTable = root;
+    let curScope: i64 = 0;
+    const n = src.len();
+    let i: i64 = 0;
+
+    while (i < n) {
+        i = skipWsNlComment(src, i);
+        if (i < 0) {
+            return -1;
+        }
+        if (i >= n) {
+            break;
+        }
+        if (byteAt(src, i) == 91) {
+            let isAot = false;
+            if (i + 1 < n && byteAt(src, i + 1) == 91) {
+                isAot = true;
+                i = i + 2;
+            } else {
+                i = i + 1;
+            }
+            let keyStarts = Vec<i64>.new();
+            let keyLens = Vec<i64>.new();
+            i = parseKeyPath(src, i, pool, keyStarts, keyLens);
+            if (i < 0) {
+                return -1;
+            }
+            i = skipWsInline(src, i);
+            if (isAot) {
+                if (i + 1 >= n || byteAt(src, i) != 93 || byteAt(src, i + 1) != 93) {
+                    return -1;
+                }
+                i = i + 2;
+            } else {
+                if (i >= n || byteAt(src, i) != 93) {
+                    return -1;
+                }
+                i = i + 1;
+            }
+            i = expectLineEnd(src, i);
+            if (i < 0) {
+                return -1;
+            }
+
+            // Resolve path from root.
+            let cur = root;
+            const segCount = keyStarts.len();
+            let s: i64 = 0;
+            while (s < segCount - 1) {
+                const ks = getI64(keyStarts, s);
+                const kl = getI64(keyLens, s);
+                const existing = findChildByPool(nodeFirst, edgeKeyStart, edgeKeyLen, edgeChild, edgeNext, pool, cur, ks, kl);
+                if (existing < 0) {
+                    const sub = newNode(
+                    nodeKind, nodeState, nodeScope, nodeValStart, nodeValLen, nodeFirst, nodeLast,
+                    1, 2, -1, -1, 0
+                    );
+                    addEdge(nodeFirst, nodeLast, edgeKeyStart, edgeKeyLen, edgeChild, edgeNext, cur, ks, kl, sub);
+                    cur = sub;
+                } else {
+                    const ek = getI64(nodeKind, existing);
+                    if (ek == 1) {
+                        cur = existing;
+                    } else if (ek == 4) {
+                        const lastEdge = getI64(nodeLast, existing);
+                        if (lastEdge < 0) {
+                            return -1;
+                        }
+                        cur = getI64(edgeChild, lastEdge);
+                    } else {
+                        return -1;
+                    }
+                }
+                s = s + 1;
+            }
+
+            const lastKs = getI64(keyStarts, segCount - 1);
+            const lastKl = getI64(keyLens, segCount - 1);
+            const existing = findChildByPool(nodeFirst, edgeKeyStart, edgeKeyLen, edgeChild, edgeNext, pool, cur, lastKs, lastKl);
+            const newSc = getI64(nextScope, 0);
+            setI64(nextScope, 0, newSc + 1);
+
+            if (!isAot) {
+                if (existing < 0) {
+                    const sub = newNode(
+                    nodeKind, nodeState, nodeScope, nodeValStart, nodeValLen, nodeFirst, nodeLast,
+                    1, 1, newSc, -1, 0
+                    );
+                    addEdge(nodeFirst, nodeLast, edgeKeyStart, edgeKeyLen, edgeChild, edgeNext, cur, lastKs, lastKl, sub);
+                    curTable = sub;
+                    curScope = newSc;
+                } else if (getI64(nodeKind, existing) == 1 && getI64(nodeState, existing) == 2) {
+                    setI64(nodeState, existing, 1);
+                    setI64(nodeScope, existing, newSc);
+                    curTable = existing;
+                    curScope = newSc;
+                } else {
+                    return -1;
+                }
+            } else {
+                let aotNode: i64 = -1;
+                if (existing < 0) {
+                    aotNode = newNode(
+                    nodeKind, nodeState, nodeScope, nodeValStart, nodeValLen, nodeFirst, nodeLast,
+                    4, 1, -1, -1, 0
+                    );
+                    addEdge(nodeFirst, nodeLast, edgeKeyStart, edgeKeyLen, edgeChild, edgeNext, cur, lastKs, lastKl, aotNode);
+                } else if (getI64(nodeKind, existing) == 4) {
+                    aotNode = existing;
+                } else {
+                    return -1;
+                }
+                const elem = newNode(
+                nodeKind, nodeState, nodeScope, nodeValStart, nodeValLen, nodeFirst, nodeLast,
+                1, 1, newSc, -1, 0
+                );
+                addEdge(nodeFirst, nodeLast, edgeKeyStart, edgeKeyLen, edgeChild, edgeNext, aotNode, -1, 0, elem);
+                curTable = elem;
+                curScope = newSc;
+            }
+        } else {
+            i = parseKeyValueInto(
+            src, i, 0, curTable, curScope, nextScope, pool,
+            nodeKind, nodeState, nodeScope, nodeValStart, nodeValLen, nodeFirst, nodeLast,
+            edgeKeyStart, edgeKeyLen, edgeChild, edgeNext
+            );
+            if (i < 0) {
+                return -1;
+            }
+            i = expectLineEnd(src, i);
+            if (i < 0) {
+                return -1;
+            }
+        }
+    }
+    return root;
+}
+
+// Parses either a root TOML document or a standalone inline table `{ ... }`.
+function parseTableOrDocument(
+src: str,
+mut pool: Vec<u8>,
+mut nodeKind: Vec<i64>,
+mut nodeState: Vec<i64>,
+mut nodeScope: Vec<i64>,
+mut nodeValStart: Vec<i64>,
+mut nodeValLen: Vec<i64>,
+mut nodeFirst: Vec<i64>,
+mut nodeLast: Vec<i64>,
+mut edgeKeyStart: Vec<i64>,
+mut edgeKeyLen: Vec<i64>,
+mut edgeChild: Vec<i64>,
+mut edgeNext: Vec<i64>
+): i64 {
+    if (!validateRawBytes(src)) {
+        return -1;
+    }
+    const n = src.len();
+    let i: i64 = 0;
+    while (i < n && (byteAt(src, i) == 32 || byteAt(src, i) == 9 || byteAt(src, i) == 10 || byteAt(src, i) == 13)) {
+        i = i + 1;
+    }
+    if (i < n && byteAt(src, i) == 123) {
+        let nextScope = Vec<i64>.new();
+        nextScope.push(1);
+        let outNode = Vec<i64>.new();
+        outNode.push(-1);
+        let endPos = parseValue(
+        src, i, 0, nextScope, pool,
+        nodeKind, nodeState, nodeScope, nodeValStart, nodeValLen, nodeFirst, nodeLast,
+        edgeKeyStart, edgeKeyLen, edgeChild, edgeNext, outNode
+        );
+        if (endPos < 0) {
+            return -1;
+        }
+        while (endPos < n && (byteAt(src, endPos) == 32 || byteAt(src, endPos) == 9 || byteAt(src, endPos) == 10 || byteAt(src, endPos) == 13)) {
+            endPos = endPos + 1;
+        }
+        if (endPos != n) {
+            return -1;
+        }
+        return getI64(outNode, 0);
+    }
+    return parseRootDocument(
+    src, pool,
+    nodeKind, nodeState, nodeScope, nodeValStart, nodeValLen, nodeFirst, nodeLast,
+    edgeKeyStart, edgeKeyLen, edgeChild, edgeNext
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Canonical Serialization (returns valid single-line TOML value tokens)
+// ---------------------------------------------------------------------------
+
+function serializeNode(
+nid: i64,
+pool: Vec<u8>,
+nodeKind: Vec<i64>,
+nodeValStart: Vec<i64>,
+nodeValLen: Vec<i64>,
+nodeFirst: Vec<i64>,
+edgeKeyStart: Vec<i64>,
+edgeKeyLen: Vec<i64>,
+edgeChild: Vec<i64>,
+edgeNext: Vec<i64>,
+mut out: Vec<u8>
+) {
+    const kind = getI64(nodeKind, nid);
+    if (kind == 5) {
+        const start = getI64(nodeValStart, nid);
+        const len = getI64(nodeValLen, nid);
+        let i: i64 = 0;
+        while (i < len) {
+            pushByte(out, pool[start + i] as i64);
+            i = i + 1;
+        }
+        return;
+    }
+    if (kind == 1 || kind == 2) {
+        pushByte(out, 123);
+        let e = getI64(nodeFirst, nid);
+        let first = true;
+        while (e >= 0) {
+            if (!first) {
+                pushByte(out, 44);
+                pushByte(out, 32);
+            } else {
+                pushByte(out, 32);
+                first = false;
+            }
+            const ks = getI64(edgeKeyStart, e);
+            const kl = getI64(edgeKeyLen, e);
+            if (isBareKeyPool(pool, ks, kl)) {
+                let k: i64 = 0;
+                while (k < kl) {
+                    pushByte(out, pool[ks + k] as i64);
+                    k = k + 1;
+                }
+            } else {
+                appendQuotedPool(out, pool, ks, kl);
+            }
+            pushByte(out, 32);
+            pushByte(out, 61);
+            pushByte(out, 32);
+            serializeNode(
+            getI64(edgeChild, e), pool, nodeKind, nodeValStart, nodeValLen,
+            nodeFirst, edgeKeyStart, edgeKeyLen, edgeChild, edgeNext, out
+            );
+            e = getI64(edgeNext, e);
+        }
+        if (!first) {
+            pushByte(out, 32);
+        }
+        pushByte(out, 125);
+        return;
+    }
+    // 3 or 4
+    pushByte(out, 91);
+    let e = getI64(nodeFirst, nid);
+    let first = true;
+    while (e >= 0) {
+        if (!first) {
+            pushByte(out, 44);
+            pushByte(out, 32);
+        } else {
+            first = false;
+        }
+        serializeNode(
+        getI64(edgeChild, e), pool, nodeKind, nodeValStart, nodeValLen,
+        nodeFirst, edgeKeyStart, edgeKeyLen, edgeChild, edgeNext, out
+        );
+        e = getI64(edgeNext, e);
+    }
+    pushByte(out, 93);
+}
+
+// ---------------------------------------------------------------------------
+// Public API (9 exported functions matching data/json conventions)
+// ---------------------------------------------------------------------------
+
+export function valid(doc: str): bool {
+    let pool = Vec<u8>.new();
+    let nodeKind = Vec<i64>.new();
+    let nodeState = Vec<i64>.new();
+    let nodeScope = Vec<i64>.new();
+    let nodeValStart = Vec<i64>.new();
+    let nodeValLen = Vec<i64>.new();
+    let nodeFirst = Vec<i64>.new();
+    let nodeLast = Vec<i64>.new();
+    let edgeKeyStart = Vec<i64>.new();
+    let edgeKeyLen = Vec<i64>.new();
+    let edgeChild = Vec<i64>.new();
+    let edgeNext = Vec<i64>.new();
+    const root = parseRootDocument(
+    doc, pool,
+    nodeKind, nodeState, nodeScope, nodeValStart, nodeValLen, nodeFirst, nodeLast,
+    edgeKeyStart, edgeKeyLen, edgeChild, edgeNext
+    );
+    return root >= 0;
+}
+
+export function get(doc: str, key: str): Result<str, i64> {
+    let pool = Vec<u8>.new();
+    let nodeKind = Vec<i64>.new();
+    let nodeState = Vec<i64>.new();
+    let nodeScope = Vec<i64>.new();
+    let nodeValStart = Vec<i64>.new();
+    let nodeValLen = Vec<i64>.new();
+    let nodeFirst = Vec<i64>.new();
+    let nodeLast = Vec<i64>.new();
+    let edgeKeyStart = Vec<i64>.new();
+    let edgeKeyLen = Vec<i64>.new();
+    let edgeChild = Vec<i64>.new();
+    let edgeNext = Vec<i64>.new();
+    const root = parseTableOrDocument(
+    doc, pool,
+    nodeKind, nodeState, nodeScope, nodeValStart, nodeValLen, nodeFirst, nodeLast,
+    edgeKeyStart, edgeKeyLen, edgeChild, edgeNext
+    );
+    if (root < 0) {
+        return err(-1);
+    }
+    const child = findChildByStr(nodeFirst, edgeKeyStart, edgeKeyLen, edgeChild, edgeNext, pool, root, key);
+    if (child < 0) {
+        return err(-2);
+    }
+    let out = Vec<u8>.new();
+    serializeNode(
+    child, pool, nodeKind, nodeValStart, nodeValLen,
+    nodeFirst, edgeKeyStart, edgeKeyLen, edgeChild, edgeNext, out
+    );
+    return ok(bytesToStr(out));
+}
+
+export function at(arr: str, index: i64): Result<str, i64> {
+    if (!validateRawBytes(arr)) {
+        return err(-1);
+    }
+    const n = arr.len();
+    let i: i64 = 0;
+    while (i < n && (byteAt(arr, i) == 32 || byteAt(arr, i) == 9 || byteAt(arr, i) == 10 || byteAt(arr, i) == 13)) {
+        i = i + 1;
+    }
+    if (i >= n || byteAt(arr, i) != 91) {
+        return err(-1);
+    }
+    let pool = Vec<u8>.new();
+    let nodeKind = Vec<i64>.new();
+    let nodeState = Vec<i64>.new();
+    let nodeScope = Vec<i64>.new();
+    let nodeValStart = Vec<i64>.new();
+    let nodeValLen = Vec<i64>.new();
+    let nodeFirst = Vec<i64>.new();
+    let nodeLast = Vec<i64>.new();
+    let edgeKeyStart = Vec<i64>.new();
+    let edgeKeyLen = Vec<i64>.new();
+    let edgeChild = Vec<i64>.new();
+    let edgeNext = Vec<i64>.new();
+    let nextScope = Vec<i64>.new();
+    nextScope.push(1);
+    let outNode = Vec<i64>.new();
+    outNode.push(-1);
+
+    let endPos = parseValue(
+    arr, i, 0, nextScope, pool,
+    nodeKind, nodeState, nodeScope, nodeValStart, nodeValLen, nodeFirst, nodeLast,
+    edgeKeyStart, edgeKeyLen, edgeChild, edgeNext, outNode
+    );
+    if (endPos < 0) {
+        return err(-1);
+    }
+    while (endPos < n && (byteAt(arr, endPos) == 32 || byteAt(arr, endPos) == 9 || byteAt(arr, endPos) == 10 || byteAt(arr, endPos) == 13)) {
+        endPos = endPos + 1;
+    }
+    if (endPos != n) {
+        return err(-1);
+    }
+    if (index < 0) {
+        return err(-2);
+    }
+    const arrNode = getI64(outNode, 0);
+    let e = getI64(nodeFirst, arrNode);
+    let cur: i64 = 0;
+    while (e >= 0) {
+        if (cur == index) {
+            let out = Vec<u8>.new();
+            serializeNode(
+            getI64(edgeChild, e), pool, nodeKind, nodeValStart, nodeValLen,
+            nodeFirst, edgeKeyStart, edgeKeyLen, edgeChild, edgeNext, out
+            );
+            return ok(bytesToStr(out));
+        }
+        cur = cur + 1;
+        e = getI64(edgeNext, e);
+    }
+    return err(-2);
+}
+
+export function asString(raw: str): Result<str, i64> {
+    if (!validateRawBytes(raw)) {
+        return err(-1);
+    }
+    let out = Vec<u8>.new();
+    const endPos = parseTomlString(raw, 0, true, out);
+    if (endPos != raw.len()) {
+        return err(-1);
+    }
+    return ok(bytesToStr(out));
+}
+
+export function readString(doc: str, key: str, mut out: Vec<u8>): Result<i64, i64> {
+    clearBytes(out);
+    let pool = Vec<u8>.new();
+    let nodeKind = Vec<i64>.new();
+    let nodeState = Vec<i64>.new();
+    let nodeScope = Vec<i64>.new();
+    let nodeValStart = Vec<i64>.new();
+    let nodeValLen = Vec<i64>.new();
+    let nodeFirst = Vec<i64>.new();
+    let nodeLast = Vec<i64>.new();
+    let edgeKeyStart = Vec<i64>.new();
+    let edgeKeyLen = Vec<i64>.new();
+    let edgeChild = Vec<i64>.new();
+    let edgeNext = Vec<i64>.new();
+    const root = parseTableOrDocument(
+    doc, pool,
+    nodeKind, nodeState, nodeScope, nodeValStart, nodeValLen, nodeFirst, nodeLast,
+    edgeKeyStart, edgeKeyLen, edgeChild, edgeNext
+    );
+    if (root < 0) {
+        return err(-1);
+    }
+    const child = findChildByStr(nodeFirst, edgeKeyStart, edgeKeyLen, edgeChild, edgeNext, pool, root, key);
+    if (child < 0) {
+        return err(-2);
+    }
+    if (getI64(nodeKind, child) != 5) {
+        return err(-1);
+    }
+    const vs = getI64(nodeValStart, child);
+    const vl = getI64(nodeValLen, child);
+    if (vl < 2 || (pool[vs] as i64) != 34) {
+        return err(-1);
+    }
+    let tok = Vec<u8>.new();
+    let k: i64 = 0;
+    while (k < vl) {
+        pushByte(tok, pool[vs + k] as i64);
+        k = k + 1;
+    }
+    const rawStr = bytesToStr(tok);
+    const endPos = parseTomlString(rawStr, 0, false, out);
+    if (endPos != rawStr.len()) {
+        clearBytes(out);
+        return err(-1);
+    }
+    return ok(out.len());
+}
+
+export function asBool(raw: str): Result<bool, i64> {
+    if (sliceEq(raw, 0, raw.len(), "true")) {
+        return ok(true);
+    }
+    if (sliceEq(raw, 0, raw.len(), "false")) {
+        return ok(false);
+    }
+    return err(-1);
+}
+
+export function asInt(raw: str): Result<i64, i64> {
+    const n = raw.len();
+    if (!isValidIntSlice(raw, 0, n)) {
+        return err(-1);
+    }
+    const b0 = byteAt(raw, 0);
+    // Hex / Octal / Binary (non-negative, max i64 = 9223372036854775807)
+    if (b0 == 48 && n >= 3) {
+        const b1 = byteAt(raw, 1);
+        let base: i64 = 0;
+        if (b1 == 120) {
+            base = 16;
+        } else if (b1 == 111) {
+            base = 8;
+        } else if (b1 == 98) {
+            base = 2;
+        }
+        if (base > 0) {
+            let acc: i64 = 0;
+            let i: i64 = 2;
+            const maxPos: i64 = 9223372036854775807;
+            while (i < n) {
+                const c = byteAt(raw, i);
+                if (c != 95) {
+                    const d = hexVal(c);
+                    if (acc > (maxPos - d) / base) {
+                        return err(-1);
+                    }
+                    acc = acc * base + d;
+                }
+                i = i + 1;
+            }
+            return ok(acc);
+        }
+    }
+    // Decimal
+    let neg = false;
+    let i: i64 = 0;
+    if (b0 == 45) {
+        neg = true;
+        i = 1;
+    } else if (b0 == 43) {
+        i = 1;
+    }
+    if (neg) {
+        let acc: i64 = 0;
+        while (i < n) {
+            const c = byteAt(raw, i);
+            if (c != 95) {
+                const d = c - 48;
+                if (acc < -922337203685477580 || (acc == -922337203685477580 && d > 8)) {
+                    return err(-1);
+                }
+                acc = acc * 10 - d;
+            }
+            i = i + 1;
+        }
+        return ok(acc);
+    }
+    let acc: i64 = 0;
+    const maxPos: i64 = 9223372036854775807;
+    while (i < n) {
+        const c = byteAt(raw, i);
+        if (c != 95) {
+            const d = c - 48;
+            if (acc > (maxPos - d) / 10) {
+                return err(-1);
+            }
+            acc = acc * 10 + d;
+        }
+        i = i + 1;
+    }
+    return ok(acc);
+}
