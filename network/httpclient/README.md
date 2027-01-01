@@ -1,6 +1,6 @@
-# HTTP GET for Luma
+# HTTP client for Luma
 
-Use this synchronous client in a script or on a worker thread. Version 0.3.0
+Use this synchronous client in a script or on a worker thread. Version 0.4.0
 supports Linux x86-64 with the full Luma 0.10.11 compiler or later. Install a C linker,
 libsoup 3 and a GIO TLS backend. On Ubuntu install `build-essential`,
 `libsoup-3.0-dev` and `glib-networking`.
@@ -48,6 +48,48 @@ such as 404. Redirects and automatic content decoding are disabled. Each
 call uses a new direct connection with normal certificate verification.
 Use trusted URLs. No system proxy is used.
 
+## Send a POST request
+
+Version 0.4.0 adds `postWithin(url, policy, totalMs, data, out)`. This
+example sends a form to the [local server](../http/examples/server.lm)
+and reads the echoed bytes. Use the same native dependencies as for GET.
+
+```ts
+import * as client from "httpclient";
+
+function main() {
+    const headers = client.withHeader(client.limits(3, 65536), "X-Token", "example");
+    const policy = client.withHeader(headers, "Content-Type", "application/x-www-form-urlencoded");
+    const form = "name=Luma+Lang&n=42";
+    let data = Vec<u8>.new();
+    for (const i of 0..form.len()) { data.push(form[i]); }
+    let body = Vec<u8>.new();
+    switch (client.postWithin("http://127.0.0.1:8080/echo", policy, 5000, data, body)) {
+        case ok(status): {
+            println(status);
+            println(body.len());
+        }
+        case err(problem): println(client.errorName(problem));
+    }
+}
+```
+
+- Set one `Content-Type` with `withHeader`. Supply a `type/subtype` such
+  as `application/json` or `application/octet-stream`. You can include
+  parameters such as `; charset=utf-8`. The client checks the two tokens
+  and the header limits. The caller supplies valid parameters.
+- Encode the request yourself. The client copies the input vector once
+  before sending, preserving every byte including zero. Empty vectors
+  send an empty POST. The byte limit applies to the response. Allow
+  memory for the entire upload and its copy.
+- The input stays unchanged when the two vectors are distinct. To
+  replace the input with the response, pass the same vector twice.
+  Any error clears the output vector.
+- The client sends a single POST. It returns redirects and authentication
+  challenges as HTTP statuses. If the transport attempts a restart, the
+  client cancels it before sending a second request. After a timeout or
+  lost response, the server may have processed the request.
+
 ## Request headers
 
 Add headers to the limits before the call. This sends a token with the
@@ -59,8 +101,8 @@ client.getWithin("http://127.0.0.1:8080/health", policy, 5000, body)
 ```
 
 `withHeader(policy, name, value)` returns a new policy and works with
-`getWith` and `getWithin`. Names are case-insensitive. Setting `x-token`
-replaces any earlier `X-Token` value in the new policy.
+`getWith`, `getWithin` and `postWithin`. Names are case-insensitive.
+Setting `x-token` replaces any earlier `X-Token` value in the new policy.
 
 - A name is an HTTP token of up to 64 bytes. The value holds up to 4096
   bytes of printable ASCII, spaces and tabs.
@@ -86,9 +128,10 @@ client.getWithin("http://127.0.0.1:8080/health", client.limits(3, 65536), 5000, 
 
 This allows three seconds per socket operation, 65536 response bytes and
 5000 milliseconds in total. The total must be 1 to 3600000 milliseconds.
-The monotonic clock starts before connecting and covers waiting for headers
-and reading the body. Either timeout returns `timeout` and clears the body.
-This call uses system certificate trust.
+For both `getWithin` and `postWithin`, the monotonic clock covers connecting,
+sending the request, waiting for headers and reading the response. For
+POST it starts before the upload copy. Either timeout returns `timeout`
+and clears the output. Both calls use system certificate trust.
 
 Each call starts one timer thread and uses a private GLib cancellation
 token. Finishing early wakes and joins the timer immediately. Failure to
@@ -116,5 +159,7 @@ debug and release builds without changing the system trust store.
 The [deadline tests](tests/deadline.lm) include a server that never replies
 during the deadline and one that sends a byte every 50 milliseconds.
 The [header tests](tests/headers.lm) send, replace and refuse request
-headers. Use `--catalog` to repeat the suite with the published package
-and check that the lockfile works offline.
+headers. The [POST tests](tests/post.lm) cover forms, empty and binary
+bodies, redirects, lost responses, response limits and stalled uploads.
+Use `--catalog` to test the published package and offline lockfile restore.
+The POST tests run for local installs and catalog versions 0.4.0 and later.

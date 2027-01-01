@@ -4,6 +4,9 @@ extern "C" function soup_session_set_proxy_resolver(session: ptr, resolver: ptr)
 extern "C" function soup_session_set_tls_database(session: ptr, db: ptr);
 extern "C" function soup_message_new(method: str, url: str): ptr;
 extern "C" function soup_message_set_flags(message: ptr, flags: i32);
+extern "C" function soup_message_set_request_body_from_bytes(message: ptr, contentType: ptr, bytes: ptr);
+extern "C" function soup_message_add_status_code_handler(message: ptr, signal: str, status: u32, cb: ptr, data: ptr): u64;
+extern "C" function soup_auth_manager_get_type(): u64;
 extern "C" function soup_content_decoder_get_type(): u64;
 extern "C" function soup_message_disable_feature(message: ptr, feature: u64);
 extern "C" function soup_session_send(session: ptr, message: ptr, cancel: ptr, error: ptr): ptr;
@@ -13,6 +16,8 @@ extern "C" function soup_message_get_response_headers(message: ptr): ptr;
 extern "C" function soup_message_headers_get_one(headers: ptr, name: str): ptr;
 extern "C" function soup_message_headers_replace(headers: ptr, name: str, value: str);
 extern "C" function soup_message_headers_get_content_length(headers: ptr): i64;
+extern "C" function g_bytes_new(data: ptr, size: u64): ptr;
+extern "C" function g_bytes_unref(bytes: ptr);
 extern "C" function g_input_stream_read(stream: ptr, buf: ptr, count: i64, cancel: ptr, error: ptr): i64;
 extern "C" function g_tls_file_database_new(path: str, error: ptr): ptr;
 extern "C" function g_io_error_quark(): u32;
@@ -20,6 +25,8 @@ extern "C" function g_tls_error_quark(): u32;
 extern "C" function g_error_matches(error: ptr, domain: u32, code: i32): i32;
 extern "C" function g_error_free(error: ptr);
 extern "C" function g_object_unref(obj: ptr);
+extern "C" function g_signal_connect_data(obj: ptr, signal: str, cb: ptr, data: ptr, destroy: ptr, flags: i32): u64;
+extern "C" function g_signal_stop_emission_by_name(obj: ptr, signal: str);
 extern "C" function g_cancellable_new(): ptr;
 extern "C" function g_cancellable_cancel(token: ptr);
 extern "C" function g_get_monotonic_time(): i64;
@@ -119,16 +126,19 @@ export function limits(seconds: i64, bytes: i64): Limits {
     return Limits { seconds: seconds, bytes: bytes, fields: "" };
 }
 
-// A header name is an HTTP token. libsoup sets the headers that frame
-// the request, so a caller cannot replace them.
-function validName(name: str): bool {
-    const n = name.len();
-    if (n < 1 || n > 64) { return false; }
-    for (const i of 0..n) {
-        const c = name[i];
+function validToken(value: str, start: i64, end: i64): bool {
+    if (start >= end) { return false; }
+    for (const i of start..end) {
+        const c = value[i];
         if (c < 33 || c > 126 || c == 34 || c == 40 || c == 41 || c == 44 || c == 47) { return false; }
         if ((c >= 58 && c <= 64) || (c >= 91 && c <= 93) || c == 123 || c == 125) { return false; }
     }
+    return true;
+}
+
+// libsoup sets the headers that frame the request.
+function validName(name: str): bool {
+    if (name.len() > 64 || !validToken(name, 0, name.len())) { return false; }
     const lower = name.toLower();
     return lower != "host" && lower != "connection" && lower != "content-length" && lower != "transfer-encoding";
 }
@@ -145,20 +155,33 @@ function validValue(value: str): bool {
     return true;
 }
 
+// Check the media type itself. withHeader checks the entire field value,
+// including any caller-supplied parameters, and charges the header budget.
+function validMediaType(value: str): bool {
+    const slash = value.indexOf("/") ?? -1;
+    const end = value.indexOf(";") ?? value.len();
+    return validToken(value, 0, slash) && validToken(value, slash + 1, end);
+}
+
 function validLimits(policy: Limits): bool {
     return policy.bytes >= 0 && policy.bytes <= 16777216 && policy.seconds >= 1 && policy.seconds <= 3600 && policy.fields.len() <= 16384;
 }
 
 // A stored field ends with a newline, so the final split item must be empty.
-function validFields(fields: readonly str[]): bool {
+function validFields(fields: readonly str[], post: bool): bool {
     const n = fields.len();
     if (n % 2 == 0 || fields[n - 1] != "") { return false; }
     let at = 0;
+    let hasType = false;
     while (at + 1 < n) {
         if (!validName(fields[at]) || !validValue(fields[at + 1])) { return false; }
+        if (post && fields[at].toLower() == "content-type") {
+            if (hasType || !validMediaType(fields[at + 1])) { return false; }
+            hasType = true;
+        }
         at += 2;
     }
-    return true;
+    return !post || hasType;
 }
 
 // Keep only the last value of a field. Charge the 16 KiB budget for
@@ -166,7 +189,7 @@ function validFields(fields: readonly str[]): bool {
 export function withHeader(policy: Limits, name: str, value: str): Limits {
     if (!validLimits(policy) || !validName(name) || !validValue(value)) { return limits(0, -1); }
     const fields = policy.fields.split("\n");
-    if (!validFields(fields)) { return limits(0, -1); }
+    if (!validFields(fields, false)) { return limits(0, -1); }
     const wanted = name.toLower();
     let kept = StringBuilder.new();
     let at = 0;
@@ -187,19 +210,54 @@ export function withHeader(policy: Limits, name: str, value: str): Limits {
     return Limits { seconds: policy.seconds, bytes: policy.bytes, fields: kept.toString() };
 }
 
+// libsoup can requeue a 421 response even on a fresh connection. Handle
+// this status before its got-body handler so the caller gets the reply.
+export "C" function httpclientKeep421(message: ptr, data: ptr) {
+    unsafe { g_signal_stop_emission_by_name(message, "got-body"); }
+}
+
+// Cancel any other restart before a second request can go on the wire.
+export "C" function httpclientStopReplay(message: ptr, token: ptr) {
+    unsafe { g_cancellable_cancel(token); }
+}
+
+// A null payload selects GET. Even an empty POST has a non-null GBytes.
+struct Transfer {
+    url: str,
+    ca: str,
+    payload: ptr,
+}
+
 // The token is borrowed. Keep it alive until the call returns.
 export unsafe function getWith(url: str, policy: Limits, ca: str, token: ptr, mut out: Vec<u8>): Result<i64, HttpError> {
+    return requestWith(Transfer { url: url, ca: ca, payload: 0 }, policy, token, out);
+}
+
+unsafe function requestWith(transfer: Transfer, policy: Limits, token: ptr, mut out: Vec<u8>): Result<i64, HttpError> {
     out.clear();
+    const url = transfer.url;
+    const ca = transfer.ca;
+    const payload = transfer.payload;
     const limit = policy.bytes;
     if (!validLimits(policy)) { return err(HttpError.Invalid); }
     if (!url.startsWith("https://") && !url.startsWith("http://")) { return err(HttpError.Invalid); }
     if (ca != "" && !ca.startsWith("/")) { return err(HttpError.Invalid); }
     const fields = policy.fields.split("\n");
-    if (!validFields(fields)) { return err(HttpError.Invalid); }
-    const message = soup_message_new("GET", url);
+    if (!validFields(fields, payload != 0)) { return err(HttpError.Invalid); }
+    let method = "GET";
+    if (payload != 0) { method = "POST"; }
+    const message = soup_message_new(method, url);
     if (message == 0) { return err(HttpError.Invalid); }
-    soup_message_set_flags(message, 2);
+    soup_message_set_flags(message, 2); // SOUP_MESSAGE_NO_REDIRECT
     soup_message_disable_feature(message, soup_content_decoder_get_type());
+    if (payload != 0) {
+        // A fresh session sends one non-idempotent request. Do not replay it
+        // on an authentication challenge. The policy supplies Content-Type.
+        soup_message_disable_feature(message, soup_auth_manager_get_type());
+        soup_message_add_status_code_handler(message, "got-body", 421, fnPtr(httpclientKeep421), 0);
+        g_signal_connect_data(message, "restarted", fnPtr(httpclientStopReplay), token, 0, 0);
+        soup_message_set_request_body_from_bytes(message, 0, payload);
+    }
     let at = 0;
     while (at + 1 < fields.len()) {
         soup_message_headers_replace(soup_message_get_request_headers(message), fields[at], fields[at + 1]);
@@ -254,11 +312,37 @@ export "C" function httpclientDeadline(queue: ptr): ptr {
     return 0;
 }
 
+function deadlineAfter(totalMs: i64): i64 {
+    if (totalMs < 1 || totalMs > 3600000) { return 0; }
+    unsafe { return g_get_monotonic_time() + totalMs * 1000; }
+}
+
 export function getWithin(url: str, policy: Limits, totalMs: i64, mut out: Vec<u8>): Result<i64, HttpError> {
-    out.clear();
-    if (totalMs < 1 || totalMs > 3600000 || !validLimits(policy)) { return err(HttpError.Invalid); }
+    return within(Transfer { url: url, ca: "", payload: 0 }, policy, deadlineAfter(totalMs), out);
+}
+
+export function postWithin(url: str, policy: Limits, totalMs: i64, data: Vec<u8>, mut out: Vec<u8>): Result<i64, HttpError> {
+    const deadline = deadlineAfter(totalMs);
+    if (deadline == 0 || !validLimits(policy)) {
+        out.clear();
+        return err(HttpError.Invalid);
+    }
     unsafe {
-        const deadline = g_get_monotonic_time() + totalMs * 1000;
+        // Copy before clearing out. The caller may reuse one vector for both.
+        let start: ptr = 0;
+        if (!data.isEmpty()) { start = addrOf(data[0]); }
+        const payload = g_bytes_new(start, data.len() as u64);
+        const result = within(Transfer { url: url, ca: "", payload: payload }, policy, deadline, out);
+        g_bytes_unref(payload);
+        return result;
+    }
+}
+
+function within(transfer: Transfer, policy: Limits, deadline: i64, mut out: Vec<u8>): Result<i64, HttpError> {
+    out.clear();
+    if (deadline == 0 || !validLimits(policy)) { return err(HttpError.Invalid); }
+    unsafe {
+        if (g_get_monotonic_time() >= deadline) { return err(HttpError.Timeout); }
         const token = g_cancellable_new();
         const queue = g_async_queue_new();
         const time = g_variant_new_int64(deadline);
@@ -271,7 +355,7 @@ export function getWithin(url: str, policy: Limits, totalMs: i64, mut out: Vec<u
             g_object_unref(token);
             return err(HttpError.Transport);
         }
-        const response = getWith(url, policy, "", token, out);
+        const response = requestWith(transfer, policy, token, out);
         // Record completion before waking the timer. A late wakeup cannot
         // turn an on-time result into a timeout or let a late result through.
         const finished = g_get_monotonic_time();

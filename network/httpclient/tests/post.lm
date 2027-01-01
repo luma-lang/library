@@ -1,0 +1,55 @@
+import * as http from "httpclient";
+import * as os from "os";
+
+function main() {
+    const url = os.argStr(1);
+    const mode = os.argStr(2);
+    let policy = http.withHeader(http.limits(3, 8192), "X-Token", "abc");
+    if (mode != "missing") {
+        policy = http.withHeader(policy, "Content-Type", "text/plain");
+        policy = http.withHeader(policy, "content-TYPE", os.argStr(3));
+    }
+    if (mode == "duplicate") { policy.fields = "Content-Type\na/b\ncontent-type\nc/d\n"; }
+    if (mode == "framing") { policy = http.withHeader(policy, "Content-Length", "1"); }
+    let ms = 5000;
+    if (mode == "deadline" || mode == "upload") { ms = 250; }
+    if (mode == "invalid") { ms = 0; }
+
+    let data = Vec<u8>.new();
+    if (mode == "form") {
+        const form = "name=Luma+Lang&n=42";
+        for (const i of 0..form.len()) { data.push(form[i]); }
+    } else if (mode != "empty") {
+        let size = 8192;
+        if (mode == "upload") { size = 8388608; }
+        for (const i of 0..size) { data.push((i % 256) as u8); }
+    }
+    if (mode == "alias") {
+        switch (http.postWithin(url, policy, ms, data, data)) {
+            case ok(status): {
+                println(status);
+                println(data.len());
+            }
+            case err(_): assert(false);
+        }
+        return;
+    }
+    let body = Vec<u8>.new();
+    body.push(42);
+    const before = data.len();
+    switch (http.postWithin(url, policy, ms, data, body)) {
+        case ok(status): {
+            if (status == 201) {
+                assert(body.len() == data.len());
+                for (const i of 0..data.len()) { assert(body[i] == data[i]); }
+            }
+            println(status);
+            println(body.len());
+        }
+        case err(e): {
+            assert(body.isEmpty());
+            println(http.errorName(e));
+        }
+    }
+    assert(data.len() == before);
+}
